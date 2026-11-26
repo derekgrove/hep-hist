@@ -166,7 +166,11 @@ fn sparse_int_and_scalar_forms() {
     // Sparse int storage: cells 0 and 3 of 4.
     let h = json::from_str(&with_axis(REGULAR, r#"{"type": "int", "index": [[3, 0]], "values": [7, 2]}"#)).unwrap();
     assert_eq!(h.storage, Storage::Int { values: vec![2, 0, 0, 7] });
-    // Integral floats are integers of an int storage; integers are numbers of a double storage.
+    // Integral floats are integers, as JSON Schema counts them (uhi_schema, bins, an int storage's values);
+    // integers are numbers of a double storage.
+    let h = json::from_str(r#"{"uhi_schema": 1.0, "axes": [{"type": "regular", "lower": 0, "upper": 2, "bins": 2.0,
+        "underflow": true, "overflow": true, "circular": false}], "storage": {"type": "double", "values": [0, 1, 2, 3]}}"#).unwrap();
+    assert_eq!((h.axes[0].bins(), h.storage), (2, Storage::Double { values: vec![0.0, 1.0, 2.0, 3.0] }));
     let h = json::from_str(&with_axis(REGULAR, r#"{"type": "int", "values": [0.0, 1.0, 2e0, 3]}"#)).unwrap();
     assert_eq!(h.storage, Storage::Int { values: vec![0, 1, 2, 3] });
     // A histogram without axes: a number, or a list of one.

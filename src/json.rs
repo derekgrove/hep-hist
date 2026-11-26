@@ -204,6 +204,14 @@ fn number(v: &Value) -> Option<Num> {
     }
 }
 
+/// An integer as JSON Schema (draft 7) counts one: any number without a fraction, so `2.0` too.
+fn integral(v: &Value) -> Option<i64> {
+    match number(v)? {
+        Num::Int(i) => Some(i),
+        Num::Float(x) => integer(x),
+    }
+}
+
 fn kind(v: &Value) -> &'static str {
     if number(v).is_some() {
         return "a number";
@@ -277,7 +285,7 @@ pub(crate) fn histogram(v: &Value, at: &str, arrays: &mut dyn Arrays, budget: &m
     let map = object(v, at)?;
     check_keys(map, at, "a histogram", HISTOGRAM_KEYS, &["uhi_schema", "axes", "storage"])?;
     let schema = &map["uhi_schema"];
-    match schema.as_i64() {
+    match integral(schema) {
         Some(1) => {}
         Some(n) if n > 1 => {
             return Err(Error::Unsupported(format!("{}: uhi_schema {n} (this crate reads uhi_schema 1)", join(at, "uhi_schema"))));
@@ -322,8 +330,7 @@ fn axis(v: &Value, at: &str, arrays: &mut dyn Arrays) -> Result<Axis> {
             let own = ["lower", "upper", "bins", "underflow", "overflow", "circular"];
             check_keys(map, at, &what, &keys(&own), &own)?;
             let bins = &map["bins"];
-            let bins = bins
-                .as_u64()
+            let bins = integral(bins)
                 .and_then(|b| usize::try_from(b).ok())
                 .ok_or_else(|| invalid(join(at, "bins"), format!("a non-negative integer expected, not {bins}")))?;
             AxisKind::Regular {
@@ -365,11 +372,7 @@ fn axis(v: &Value, at: &str, arrays: &mut dyn Arrays) -> Result<Axis> {
                 let categories = list
                     .iter()
                     .enumerate()
-                    .map(|(k, v)| match number(v) {
-                        Some(Num::Int(i)) => Ok(i),
-                        Some(Num::Float(x)) if integer(x).is_some() => Ok(x as i64),
-                        _ => Err(bad(k, v, "an integer")),
-                    })
+                    .map(|(k, v)| integral(v).ok_or_else(|| bad(k, v, "an integer")))
                     .collect::<Result<_>>()?;
                 AxisKind::CategoryInt { categories, flow }
             }

@@ -62,9 +62,10 @@ fn main() -> Result<(), hep_hist::Error> {
 }
 ```
 
-Reading follows the schema exactly: an unknown key, a missing one, an unknown axis or storage type, an array whose
-shape does not match the axes, an int storage holding a fraction, edges that are not finite and increasing, a
-regular axis of zero width, a category given twice or a later `uhi_schema` is an error that names where it is
+Reading checks what the schema requires (no unknown key, no missing one, known axis and storage types, unique
+categories, integers where it asks for them, `uhi_schema` 1) and what boost-histogram needs to build the axes, which
+the schema leaves open: edges finite and increasing, a regular axis finite and of non-zero width, and arrays whose
+shapes match the axes. Each failure is an error that names where it is
 (`axes[1].edges`, `["h1"].storage.values`, `run1/h.json:storage.variances (run1/h_storage_variances.npy)`) and
 why. Sparse storages are read and filled in as dense ones (as `uhi.io.from_sparse` does), empty
 (metadata-only) storages stay empty, and the single value of a histogram without axes may be a number or a list of
