@@ -26,3 +26,8 @@ pub use error::{Error, Result};
 pub use histogram::{Histogram, MAX_AXES, MAX_CELLS, WRITER};
 pub use metadata::{Metadata, MetadataValue, WriterInfo};
 pub use storage::{ArrayRef, Storage, StorageType};
+
+/// The README's examples, compiled and run as tests (with the `root` feature, which one of them needs).
+#[cfg(all(doctest, feature = "root"))]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

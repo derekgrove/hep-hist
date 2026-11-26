@@ -25,3 +25,7 @@ hep-root = { version = "0.3", optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
+
+[[example]]
+name = "root_to_uhi"
+required-features = ["root"]

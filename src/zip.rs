@@ -107,15 +107,18 @@ impl<R: Read + Seek> Archive<R> {
         // Raw, the entry can be looked at whatever its compression; then read decoded, with its CRC checked.
         let method = self.zip.by_index_raw(index)?.compression();
         if method != CompressionMethod::Stored {
-            #[allow(deprecated)]
-            let method = match method {
-                CompressionMethod::Unsupported(code) => {
-                    let known = [(8, "Deflate"), (9, "Deflate64"), (12, "bzip2"), (14, "LZMA"), (93, "Zstandard"), (95, "XZ"), (99, "AES")];
-                    let name = known.iter().find(|(c, _)| *c == code).map_or("unknown", |(_, n)| n);
-                    format!("{name}, method {code}")
-                }
-                other => other.to_string(),
-            };
+            // Without the zip crate's compression features, the methods have no names of their own.
+            use CompressionMethod as M;
+            let known = [
+                (M::DEFLATE, "Deflate, method 8"),
+                (M::DEFLATE64, "Deflate64, method 9"),
+                (M::BZIP2, "bzip2, method 12"),
+                (M::LZMA, "LZMA, method 14"),
+                (M::ZSTD, "Zstandard, method 93"),
+                (M::XZ, "XZ, method 95"),
+                (M::AES, "AES encryption, method 99"),
+            ];
+            let method = known.iter().find(|(m, _)| *m == method).map_or_else(|| format!("{method:?}"), |(_, n)| n.to_string());
             return Err(Error::Unsupported(format!("zip entry {name:?} is compressed ({method}); hep-hist reads stored entries, as uhi writes them")));
         }
         let mut file = self.zip.by_index(index)?;
