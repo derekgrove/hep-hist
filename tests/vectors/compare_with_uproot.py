@@ -1,7 +1,7 @@
 """Compares hep-hist's conversion of ROOT histograms with uproot's `to_hist()`, through files, in two steps:
 
     # 1. With ROOT and uproot (5.7) in the environment: uproot's view of every histogram and profile of the file
-    #    (as uproot's to_hist() gives it), and of back.root (the one-dimensional ones written back by hep-hist).
+    #    (as uproot's to_hist() gives it), and of back.root (each written back by hep-hist's root::add).
     cargo run --features root --example root_to_uhi -- <path to file.root> <dir>
     python compare_with_uproot.py uproot <path to file.root> <dir>
 
@@ -16,6 +16,11 @@ sum_of_weights^2 / effective entries, which is fBinSumw2 up to rounding and NaN 
 takes fBinSumw2 itself. Objects only one side converts are listed, not compared: uproot 5.7.5 cannot convert a
 TProfile2D (its to_boost raises NotImplementedError) nor an axis with only some bins labelled, which hep-hist
 refuses too.
+
+back.root is compared with the original file object by object, as uproot reads both: the class, the values and
+variances (flow cells included, except along a labelled axis, whose flow cells hep-hist does not write back, as
+uproot writes a category axis), the edges, and the titles of the object and its axes. A profile's values and
+variances, which ROOT derives from the sums it stores, are compared to 1e-12 relative; the rest exactly.
 """
 
 from __future__ import annotations
@@ -75,11 +80,15 @@ def uproot_step(root_file: Path, directory: Path):
     with uproot.open(root_file) as original, uproot.open(directory / "back.root") as written:
         for name in written.keys(cycle=False):
             o, w = original[name.replace("__", "/")], written[name]
+            n = len(o.axes)
+            flow = not any(o.axis(i).labels() for i in range(n))
             back[name] = {
-                "values": [np.asarray(o.values(flow=True)).tolist(), np.asarray(w.values(flow=True)).tolist()],
-                "variances": [np.asarray(o.variances(flow=True)).tolist(), np.asarray(w.variances(flow=True)).tolist()],
-                "edges": [o.axis().edges(flow=False).tolist(), w.axis().edges(flow=False).tolist()],
-                "titles": [[o.title, o.axis().member("fTitle")], [w.title, w.axis().member("fTitle")]],
+                "class": [o.classname, w.classname],
+                "profile": o.classname.startswith("TProfile"),
+                "values": [np.asarray(o.values(flow=flow)).tolist(), np.asarray(w.values(flow=flow)).tolist()],
+                "variances": [np.asarray(o.variances(flow=flow)).tolist(), np.asarray(w.variances(flow=flow)).tolist()],
+                "edges": [[o.axis(i).edges(flow=False).tolist() for i in range(n)], [w.axis(i).edges(flow=False).tolist() for i in range(n)]],
+                "titles": [[o.title] + [o.axis(i).member("fTitle") for i in range(n)], [w.title] + [w.axis(i).member("fTitle") for i in range(n)]],
             }
     (directory / "uproot.json").write_text(json.dumps({"to_hist": out, "back": back, "skipped": skipped}))
     print(f"{len(out)} objects read by uproot, {len(back)} written back; not converted by uproot: {skipped}")
@@ -128,12 +137,26 @@ def compare_step(directory: Path):
                     continue
             errors.append(f"{name}: {f} {g.tolist()} , uproot {w.tolist()}")
         print(f"{name}: {want['storage']}, {len(want['axes'])} axes, compared")
+    classes = {}
     for name, b in data["back"].items():
+        classes.setdefault(tuple(b["class"]), []).append(name)
         for key in ["values", "variances", "edges", "titles"]:
             original, written = b[key]
-            if not (original == written if key == "titles" else same(original, written)):
+            if key == "titles":
+                ok = original == written
+            elif key == "edges":
+                ok = len(original) == len(written) and all(same(x, y) for x, y in zip(original, written))
+            elif b["profile"]:
+                x, y = np.asarray(original, dtype=np.float64), np.asarray(written, dtype=np.float64)
+                ok = x.shape == y.shape and np.allclose(y, x, rtol=1e-12, atol=0, equal_nan=True)
+            else:
+                ok = same(original, written)
+            if not ok:
                 errors.append(f"back.root {name}: {key} {written} , original {original}")
         numbers += 2 * np.asarray(b["values"][0]).size
+    for (o, w), names in sorted(classes.items()):
+        if o != w:
+            notes.append(f"written back as {w}, read as {o}: {', '.join(names)}")
     compared = len(set(data["to_hist"]) & ours)
     print(f"{compared} histograms and {len(data['back'])} written back compared, {numbers} numbers")
     for n in notes + [f"uproot cannot convert: {s}" for s in data["skipped"]]:

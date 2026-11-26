@@ -20,6 +20,10 @@ pub enum Error {
     Zip(#[from] ::zip::result::ZipError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// hep-root's writer refused an object or a file (feature `root`).
+    #[cfg(feature = "root")]
+    #[error("ROOT writer: {0}")]
+    RootWrite(#[from] hep_root::write::WriteError),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

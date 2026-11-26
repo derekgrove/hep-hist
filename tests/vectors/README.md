@@ -55,8 +55,8 @@ A changed number and a changed flag in Rust's files were each reported, as a che
 variable bins, a TH1D with labelled bins (and set underflow and overflow cells), TH2D with `fSumw2` and TH2F with a
 variable axis without, TH3D with `fSumw2` and TH3I with variable bins on every axis without, a TProfile, a weighted
 TProfile and a TProfile2D, each of a few explicit fills. `tests/root.rs` checks every conversion against the cells
-those fills give, worked out by hand, and writes the four one-dimensional histograms hep-root writes back through
-`hep_root::write` and reads them back unchanged.
+those fills give, worked out by hand, and writes every one back through `root::add` and hep-root's writer and reads
+it back as the same histogram (the labelled TH1D without its overflow cell, which is not written back).
 
 `compare_with_uproot.py` (not run by cargo) compares hep-hist's conversion with uproot's `to_hist()`:
 
@@ -67,9 +67,11 @@ those fills give, worked out by hand, and writes the four one-dimensional histog
 Each JSON file the example wrote is validated with uhi's schema and loaded into `hist.Hist`, and compared with
 uproot's `to_hist()` of the same object: axis types, edges, categories, names and labels, the histogram's name and
 title, and every field of the storage view with flow bins (values, variances, counts, sums of weights), exactly.
-`back.root`, the one-dimensional histograms written back by `root::to_root`, is read by uproot and compared with the
-originals (values, variances, edges, titles). Result on 2026-11-26: 11 objects and 4 written back, 406 numbers, no
-difference. Not compared: the TProfile2D, which uproot 5.7.5 cannot convert (`NotImplementedError`), and which
+`back.root`, every object written back by `root::add`, is read by uproot and compared with the originals (values,
+variances, edges, the titles of the object and its axes; flow cells too, except along a labelled axis; a profile's
+values and variances to 1e-12 relative, the rest exactly). Result on 2026-11-26, with hep-root 0.4.0 (unreleased)
+and uproot 5.7.5: 11 objects and 12 written back, 826 numbers, no difference; TH1F, TH2F come back as TH1D, TH2D and
+TH1I, TH3I as TH1L, TH3L, as the root module says. Not compared: the TProfile2D, which uproot 5.7.5 cannot convert (`NotImplementedError`), and which
 `tests/root.rs` checks by hand. Noted, not failed: uproot's `to_hist()` leaves the histogram's own name and label
 unset, so hep-hist's are compared with `fName` and `fTitle`; uproot gives `sum_of_weights_squared` as `Σw² / Neff`,
 NaN in the 2 empty cells of the weighted TProfile where hep-hist gives `fBinSumw2`, 0.
@@ -78,4 +80,28 @@ The same comparison was run on hep-root's own test vector `<path to hep-root>/te
 and TH3 of every content kind, TProfile in every error mode, weighted and not), read in place: 26 objects and 5
 written back, 958 numbers, no difference. There hep-hist refuses the four histograms with only some bins labelled,
 which uproot cannot convert either (a broadcast error), and converts the eight TProfile2D, which uproot cannot; the
-histogram with fills still in its buffer is refused by hep-root.
+histogram with fills still in its buffer is refused by hep-root. With hep-root 0.4.0: 26 objects and 34 written
+back, 2554 numbers, no difference.
+
+## ROOT writing: the catalogue of `examples/uhi_to_root.rs`
+
+`examples/uhi_to_root.rs` makes 37 synthetic histograms that cover what `root::to_root` decides: 1 to 3 axes;
+regular, variable, string and integer category and boolean axes, with and without flow bins; int, double, weighted,
+mean and weighted_mean storages, and empty ones; mean storages of one and two axes; and six it refuses (no axis,
+four axes, a reversed regular axis, three axes of means, a category axis without categories, an int value an `f64`
+does not hold). `compare_root_writers.py` writes the same histograms with uproot and compares what PyROOT reads:
+
+    cargo run --features root --example uhi_to_root -- write <dir>     # catalogue.json, hephist.root
+    python tests/vectors/compare_root_writers.py uproot <dir>          # ROOT side: uproot.root
+    python tests/vectors/compare_root_writers.py compare <dir>         # ROOT side: PyROOT reads both
+    cargo run --features root --example uhi_to_root -- back <dir>      # try_from of hephist.root
+
+Result on 2026-11-26, hep-root 0.4.0 (unreleased), uproot 5.7.5, hist 2.10.1 (with the name and label set as hist
+2.12 sets them), ROOT 6.38: hep-hist writes 31 and refuses 6; uproot writes 22 and refuses 15 (int storages,
+profiles of two or three axes, a profile axis without a flow bin, empty storages, and the axes hep-hist refuses
+too). On the 20 objects both write, 1349 fields (1146 numbers) compared; the differences are those the root module
+lists: the title (label against name), uproot's `fTsumw2` and its centres of labelled axes in the statistics, the
+alphanumeric bits, and for profiles uproot's x sums with flow cells, its NaN for cells of fewer than two fills and
+its `fBinSumw2` of a `mean` storage. All 31 objects of hephist.root agree with the catalogue cell by cell (1365
+numbers), their 194 statistics with `TH1::ResetStats`, and read back through `try_from` as the catalogue's
+histograms (938 numbers; the 25 means of empty profile cells read back as 0, as documented).

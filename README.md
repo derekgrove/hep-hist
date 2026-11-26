@@ -5,8 +5,8 @@ the format `hist` and `boost-histogram` save histograms in, so that a Rust progr
 takes them back without ROOT files. It implements `uhi_schema` 1 as uhi 1.2.1 specifies it (`docs/serialization.md`,
 `histogram.schema.json` and `histograms.schema.json` of that release, the same on uhi's main branch on 2026-11-02),
 in its JSON form and its zip form. With the `root` feature it converts the histograms and profiles
-[`hep-root`](https://crates.io/crates/hep-root) reads into UHI histograms, and one-dimensional histograms back into
-hep-root's writer.
+[`hep-root`](https://crates.io/crates/hep-root) reads into UHI histograms, and UHI histograms of one to three axes
+back into hep-root's writer.
 
 A histogram holds its axes (`regular`, `variable`, `category_str`, `category_int`, `boolean`, each with its
 underflow, overflow, circular or flow flags and its own `metadata` and `writer_info`), one storage (`int`,
@@ -109,8 +109,15 @@ sparse storages (they are written dense); reading compressed zip entries.
 underflow and overflow (an axis with a label on every bin becomes `category_str`, without ROOT's underflow cell
 along it); `weighted` storage when the histogram keeps `fSumw2`, otherwise `int` for the integer kinds and `double`
 for `F` and `D`; `mean` or (with `fBinSumw2`) `weighted_mean` storage for a profile; the name and title in
-`metadata`. `root::to_root` makes a `TH1D` for hep-root 0.3's writer from a one-dimensional histogram. The `root`
-module says exactly what each conversion keeps, drops and refuses.
+`metadata`.
+
+`root::to_root` makes an object for hep-root's writer, and `root::add` adds it to a `write::Directory`, as uproot 5.7
+writes the same `hist` object, so that PyROOT reads the same from either file: `TH1L`, `TH2L`, `TH3L` for an `int`
+storage, `TH1D` ... `TH3D` for `double` and (with `fSumw2`) `weighted`, `TProfile` and `TProfile2D` for `mean` and
+`weighted_mean`; category axes as labelled bins, a boolean axis as two bins. Where uproot writes nothing (int
+storages, 2D profiles, a profile axis without a flow bin), the object is the one that reads back through
+`Histogram::try_from` as the same histogram. The `root` module says exactly what each conversion keeps, drops and
+refuses, and where its file and uproot's differ.
 
 ```rust,no_run
 use hep_root::{LocalFile, RootFile};
@@ -119,11 +126,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = RootFile::open(LocalFile::open("shapes.root")?)?;
     let h = hep_hist::Histogram::try_from(&file.histogram2d_at("bin1/mass_vs_pt")?)?;
     hep_hist::zip::write_file("shapes.zip", [("bin1/mass_vs_pt", &h)])?;
+    // And back: a TH2D again, written by hep-root.
+    let mut out = hep_root::write::Directory::new();
+    hep_hist::root::add(&mut out, "mass_vs_pt", &h)?;
+    out.write_file("copy.root", &hep_root::write::Options::default())?;
     Ok(())
 }
 ```
 
 `tests/vectors/README.md` says how every part is checked against uhi, boost-histogram, hist, ROOT and uproot.
-Minimum Rust version: 1.87 (hep-root 0.3; zip is kept below 7.4, which needs 1.88).
+Minimum Rust version: 1.87 (hep-root 0.4; zip is kept below 7.4, which needs 1.88).
 
 Source: <https://gitlab.cern.ch/dgrove/hep-hist>. Licensed under the MIT license.

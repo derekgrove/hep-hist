@@ -1,6 +1,6 @@
 //! Every histogram and profile of a ROOT file, read by hep-root, converted and written as UHI JSON, one file per
-//! object (`<dir>/<path>.json`, with `/` in a path as `__`); the one-dimensional histograms that hep-root writes are
-//! also written back to `<dir>/back.root` through `hep_hist::root::to_root`, under the same names. An object
+//! object (`<dir>/<path>.json`, with `/` in a path as `__`); each is also written back to `<dir>/back.root` through
+//! `hep_hist::root::to_root`, under the same name, when it converts. An object
 //! hep-root does not read, or hep-hist does not convert, is named with the reason and skipped.
 //!
 //!     cargo run --features root --example root_to_uhi -- <path to file.root> <dir>
@@ -43,9 +43,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let name = full.replace('/', "__");
             std::fs::write(dir.join(format!("{name}.json")), json::to_string(&h)?)?;
             written += 1;
-            if let Ok(root) = hep_hist::root::to_root(&h, &name) {
-                back.add_histogram(root)?;
-                written_back += 1;
+            match hep_hist::root::add(&mut back, &name, &h) {
+                Ok(()) => written_back += 1,
+                Err(e) => println!("not written back: {full}: {e}"),
             }
         }
     }

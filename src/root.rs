@@ -26,15 +26,54 @@
 //! attributes, a profile's error mode and y (or z) range and its `fTsumwy`, `fTsumwy2`; and the underflow cell
 //! along a labelled axis.
 //!
-//! To ROOT: [`to_root`] makes a `hep_root::write::Histogram` (a `TH1D`) of a one-dimensional `int`, `double` or
-//! `weighted` histogram with a regular or variable axis, the only histograms hep-root 0.3 writes. Its name is the
-//! one given, its title the `label` metadata, the x axis title the axis's `label`; its cells are the values with
-//! the flow bins (0 for a flow bin the axis does not have), and `fSumw2` the variances of a `weighted` storage
-//! (none otherwise); `fEntries` and the stored sums are left for hep-root to compute from the bins as
-//! `TH1::ResetStats` does. Dropped: a `circular` flag (ROOT has none), the other metadata and `writer_info`.
-//! Refused (`Error::Unsupported`): several axes (until hep-root writes 2D and 3D histograms), category and boolean
-//! axes (hep-root 0.3 writes no bin labels), `mean` and `weighted_mean` storages (it writes no profiles), and a
-//! regular axis without bins or with `upper < lower`.
+//! To ROOT: [`to_root`] makes a [`RootObject`] (a `hep_root::write::Histogram` or `Profile`) and [`add`] adds it
+//! to a `hep_root::write::Directory`. Each choice is what uproot 5.7 writes for the same `hist` object (as hist 2.12
+//! makes it from the UHI histogram), as PyROOT 6.38 reads it; where uproot cannot write the object, it is the form
+//! that `Histogram::try_from` reads back as the same histogram, as far as ROOT can hold it.
+//!
+//! - Class: `int` becomes `TH1L`, `TH2L` or `TH3L` (uproot 5.7.5 cannot write an int storage: its dtype check fails
+//!   on big-endian int64; this class reads back as `int`), each value one that an `f64` holds exactly (all up to
+//!   2^53, and beyond that the multiples of powers of two), since hep-root's writer holds contents as `f64`
+//!   (refused otherwise); `double` a `TH1D`, `TH2D` or `TH3D` without `fSumw2`, `weighted` one
+//!   with `fSumw2`, the variances. An empty storage gives zero contents (and a zero `fSumw2` when `weighted`).
+//! - `mean` and `weighted_mean` of one axis become a `TProfile`, as uproot writes them, of two a `TProfile2D`
+//!   (uproot has no 2D profiles); of three they are refused (hep-root writes no `TProfile3D`). Per cell:
+//!   `fBinEntries` the counts or sums of weights; the content (Σwy) the sum of weights times the mean; `fSumw2`
+//!   (Σwy²) the squared deviations plus the sum of weights times the squared mean, the squared deviations being the
+//!   variance times `counts - 1` (`mean`) or `Σw - Σw² / Σw` (`weighted_mean`), as boost-histogram defines the
+//!   variance. Where that factor is not positive, the cell has fewer than two fills and its variance is undefined
+//!   (boost-histogram writes NaN): its deviations are 0, what ROOT holds after one fill, where uproot writes the NaN
+//!   into `fSumw2` and ROOT's errors and `fTsumwy2` become NaN. `fBinSumw2` is the sums of squared weights of a
+//!   `weighted_mean` storage and absent for `mean` (uproot writes the counts there, which ROOT reads as the same
+//!   effective entries; absent, the profile reads back as `mean`). The error mode is ROOT's default, the error of
+//!   the mean. The mean of a cell without fills is not kept: ROOT stores sums, and it reads back as 0.
+//! - Axes: `regular` becomes equal bins (refused without a bin or with `upper <= lower`: a ROOT axis increases);
+//!   `variable` its edges; `category_str` one bin per category, edges 0 to n, labelled in order, as uproot writes
+//!   it; `category_int` the same with the integers as labels (it reads back as `category_str`); `boolean` two bins
+//!   with edges 0, 1 and 2 and no labels, as uproot writes it (it reads back as `variable`). A category axis
+//!   without categories is refused. A labelled axis is alphanumeric and extendable (`fBits2`), as
+//!   `TAxis::SetBinLabel` leaves it; uproot sets no bits.
+//! - Flow cells: a histogram keeps ROOT's underflow and overflow cells only when every axis has both, as regular
+//!   and variable axes may; when one axis lacks one (a category or boolean axis, a circular axis, an axis without
+//!   underflow or without overflow), every flow cell of the histogram is 0, the flow bin of a category axis
+//!   included, as uproot writes `values(flow=False)` between zeros then. A profile keeps every cell, at its ROOT
+//!   position (the flow bin of a category axis as ROOT's overflow), and a ROOT cell the axes do not have is 0, as
+//!   uproot places them (it fails on a regular axis without a flow bin, which is placed the same way).
+//! - The title is the `label` metadata, or else `name`; an axis title the axis's `label`, or else its `name`, or
+//!   else empty; a label that is there but empty is the title, so that `try_from` reads the labels back, empty
+//!   ones too. uproot takes the title from `name` (hist has no title), and an axis title from hist's axis label,
+//!   which is the axis's name when its label is empty or missing, and `Axis 0` without either.
+//! - `fEntries` as uproot sets it: for a histogram the sum of the cells written, flow cells included; for a profile
+//!   the sum of the entries of its bins, flow bins excluded. The other statistics (`fTsumw`, `fTsumw2`, `fTsumwx`,
+//!   ...) are those ROOT's `TH1::ResetStats` computes from the bins (hep-root computes them as `GetStats` does).
+//!   uproot's differ: its `fTsumw2` is the sum of the contents, not of `fSumw2` (or of the absolute contents
+//!   without it); it puts the centres of a labelled axis at 0.5, 1.5, ..., where ROOT counts them as 0 on an
+//!   alphanumeric axis; its x sums of a profile include the flow cells.
+//!
+//! Dropped: the `circular` flag (ROOT has none), the flow cells of a histogram as above, the means of empty profile
+//! cells, the metadata other than `name` and `label`, and `writer_info`. Refused (`Error::Unsupported`): no axis
+//! or more than three, three axes of a mean storage, the axes above, and an int value an `f64` does not hold; hep-root's
+//! writer checks the rest when the object is added (`Error::RootWrite`).
 //!
 //! ```no_run
 //! use hep_root::{LocalFile, RootFile};
@@ -43,10 +82,9 @@
 //!     let file = RootFile::open(LocalFile::open("shapes.root")?)?;
 //!     let h = hep_hist::Histogram::try_from(&file.histogram_at("bin1/ttbar")?)?;
 //!     std::fs::write("ttbar.json", hep_hist::json::to_string(&h)?)?;
-//!     // In Python: hist.Hist(json.load(open("ttbar.json"), object_hook=uhi.io.json.object_hook))
-//!     let back = hep_hist::root::to_root(&h, "ttbar")?;
+//!     // In Python: hist.Hist(json.load(open("ttbar.json")))
 //!     let mut out = hep_root::write::Directory::new();
-//!     out.add_histogram(back)?;
+//!     hep_hist::root::add(&mut out, "ttbar", &h)?;
 //!     out.write_file("copy.root", &hep_root::write::Options::default())?;
 //!     Ok(())
 //! }
@@ -122,9 +160,11 @@ impl Layout {
     }
 
     fn reorder(&self, cells: &[f64], what: &str) -> Result<Vec<f64>> {
-        let expected: usize = self.root_extents.iter().product();
-        if cells.len() != expected {
-            return Err(invalid(&self.at, format!("{} {what} for {expected} cells", cells.len())));
+        // The bins come from the file: their product is checked, and then bounds every position below.
+        let expected = self.root_extents.iter().try_fold(1usize, |n, &e| n.checked_mul(e));
+        if expected != Some(cells.len()) {
+            let bins: Vec<usize> = self.root_extents.iter().map(|e| e - 2).collect();
+            return Err(invalid(&self.at, format!("{} {what} for axes of {bins:?} bins (with underflow and overflow)", cells.len())));
         }
         let extents: Vec<usize> = self.axes.iter().map(Axis::extent).collect();
         let n: usize = extents.iter().product();
@@ -265,50 +305,243 @@ impl TryFrom<&Profile2D> for Histogram {
     }
 }
 
-/// A `TH1D` for hep-root's writer, named `name`; see the [module](self) for what is kept, dropped and refused.
-pub fn to_root(h: &Histogram, name: &str) -> Result<write::Histogram> {
-    h.validate()?;
-    let [axis] = h.axes.as_slice() else {
-        return Err(Error::Unsupported(format!("a histogram of {} axes: hep-root 0.3 writes one-dimensional histograms", h.axes.len())));
-    };
-    let root_axis = match &axis.kind {
-        AxisKind::Regular { bins, lower, upper, .. } => {
-            if *bins == 0 || lower >= upper {
-                return Err(Error::Unsupported(format!("a regular axis of {bins} bins from {lower} to {upper}: ROOT needs bins and lower < upper")));
+/// What [`to_root`] makes: a histogram (`TH1L` ... `TH3D`) or a profile (`TProfile`, `TProfile2D`), as hep-root's
+/// writer takes them.
+#[derive(Debug, Clone)]
+pub enum RootObject {
+    Histogram(write::Histogram),
+    Profile(write::Profile),
+}
+
+impl RootObject {
+    /// The key name.
+    pub fn name(&self) -> &str {
+        match self {
+            RootObject::Histogram(h) => &h.name,
+            RootObject::Profile(p) => &p.histogram.name,
+        }
+    }
+
+    /// The class written: `TH1L`, `TH2D`, `TProfile`, ...
+    pub fn class_name(&self) -> &'static str {
+        match self {
+            RootObject::Histogram(h) => h.class.name(),
+            RootObject::Profile(p) => p.class_name(),
+        }
+    }
+
+    /// Adds it to a directory of a file to write (`add_histogram` or `add_profile`, which check it again).
+    pub fn add_to(self, directory: &mut write::Directory) -> Result<()> {
+        match self {
+            RootObject::Histogram(h) => directory.add_histogram(h)?,
+            RootObject::Profile(p) => directory.add_profile(p)?,
+        }
+        Ok(())
+    }
+}
+
+/// Converts `h` with [`to_root`] and adds it to `directory` under `name`.
+pub fn add(directory: &mut write::Directory, name: &str, h: &Histogram) -> Result<()> {
+    to_root(h, name)?.add_to(directory)
+}
+
+/// A title from metadata: the `label` when there is one (even empty, as `try_from` sets it from an empty ROOT
+/// title), or else the `name`, or else nothing.
+fn title(metadata: &crate::Metadata) -> String {
+    let text = |key: &str| metadata.get(key).and_then(|v| v.as_str()).map(String::from);
+    text("label").or_else(|| text("name")).unwrap_or_default()
+}
+
+/// A ROOT axis of `h`: its binning, its labels, and how its UHI cells sit among ROOT's `bins + 2`.
+struct RootAxis {
+    binning: write::Axis,
+    labels: Vec<(usize, String)>,
+    title: String,
+    bins: usize,
+    underflow: bool,
+    overflow: bool,
+}
+
+impl RootAxis {
+    fn new(axis: &Axis, i: usize) -> Result<RootAxis> {
+        let at = format!("axes[{i}]");
+        let counting = |n: usize| write::Axis::Variable((0..=n).map(|k| k as f64).collect());
+        let (binning, labels) = match &axis.kind {
+            AxisKind::Regular { bins, lower, upper, .. } => {
+                if *bins == 0 || lower >= upper {
+                    return Err(Error::Unsupported(format!("{at}: a regular axis of {bins} bins from {lower} to {upper}; ROOT needs a bin and lower < upper")));
+                }
+                (write::Axis::Fixed { bins: *bins, min: *lower, max: *upper }, vec![])
             }
-            write::Axis::Fixed { bins: *bins, min: *lower, max: *upper }
+            AxisKind::Variable { edges, .. } => (write::Axis::Variable(edges.clone()), vec![]),
+            AxisKind::CategoryStr { categories, .. } if categories.is_empty() => {
+                return Err(Error::Unsupported(format!("{at}: a category axis without categories; ROOT needs a bin")));
+            }
+            AxisKind::CategoryStr { categories, .. } => (counting(categories.len()), categories.iter().enumerate().map(|(k, c)| (k + 1, c.clone())).collect()),
+            AxisKind::CategoryInt { categories, .. } if categories.is_empty() => {
+                return Err(Error::Unsupported(format!("{at}: a category axis without categories; ROOT needs a bin")));
+            }
+            AxisKind::CategoryInt { categories, .. } => (counting(categories.len()), categories.iter().enumerate().map(|(k, c)| (k + 1, c.to_string())).collect()),
+            AxisKind::Boolean => (counting(2), vec![]),
+        };
+        let title = title(&axis.metadata);
+        Ok(RootAxis { binning, labels, title, bins: axis.bins(), underflow: axis.underflow(), overflow: axis.overflow() })
+    }
+
+    /// Whether both flow bins are there, as regular and variable axes may have them.
+    fn both_flows(&self) -> bool {
+        self.underflow && self.overflow
+    }
+
+    /// The UHI index along this axis of ROOT's bin `r` (0 underflow, `bins + 1` overflow), if it has one.
+    fn uhi_index(&self, r: usize, flow: bool) -> Option<usize> {
+        let under = self.underflow as usize;
+        match r {
+            0 => (flow && self.underflow).then_some(0),
+            r if r <= self.bins => Some(r - 1 + under),
+            _ => (flow && self.overflow).then_some(under + self.bins),
         }
-        AxisKind::Variable { edges, .. } => write::Axis::Variable(edges.clone()),
-        _ => return Err(Error::Unsupported(format!("a {} axis: hep-root 0.3 writes no bin labels", axis.type_name()))),
+    }
+}
+
+/// A UHI array (row-major, the axes' own flow bins) as ROOT's cells (global-bin order, x fastest, `bins + 2` per
+/// axis): a cell without a UHI cell, or a flow cell when `flow` is false, is 0.
+fn root_cells(axes: &[RootAxis], extents: &[usize], cells: usize, flow: bool, array: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; cells];
+    let mut r = vec![0usize; axes.len()];
+    for cell in out.iter_mut() {
+        let mut position = Some(0usize);
+        for (d, axis) in axes.iter().enumerate() {
+            position = position.zip(axis.uhi_index(r[d], flow)).map(|(p, i)| p * extents[d] + i);
+        }
+        if let Some(p) = position {
+            *cell = array[p];
+        }
+        for (d, axis) in axes.iter().enumerate() {
+            r[d] += 1;
+            if r[d] < axis.bins + 2 {
+                break;
+            }
+            r[d] = 0;
+        }
+    }
+    out
+}
+
+/// The sum of squared deviations of a profile cell from its variance, as boost-histogram defines the variance:
+/// over `counts - 1` (`mean`), or `Σw - Σw² / Σw` (`weighted_mean`). Where that is 0, or the cell is empty, the
+/// variance is undefined, and the cell's deviations are 0 (one fill deviates from its own mean by nothing).
+fn deviations(variance: f64, denominator: f64) -> f64 {
+    if denominator > 0.0 && denominator.is_finite() {
+        variance * denominator
+    } else {
+        0.0
+    }
+}
+
+/// `h` as an object for hep-root's writer, named `name`; see the [module](self) for the rules, and what is kept,
+/// dropped and refused.
+pub fn to_root(h: &Histogram, name: &str) -> Result<RootObject> {
+    h.validate()?;
+    let dimension = h.axes.len();
+    if !(1..=3).contains(&dimension) {
+        return Err(Error::Unsupported(format!("a histogram of {dimension} axes; ROOT's histograms have 1 to 3")));
+    }
+    let axes = h.axes.iter().enumerate().map(|(i, a)| RootAxis::new(a, i)).collect::<Result<Vec<_>>>()?;
+    let extents: Vec<usize> = h.axes.iter().map(Axis::extent).collect();
+    let cells = axes.iter().try_fold(1usize, |n, a| n.checked_mul(a.bins + 2)).filter(|&n| n <= i32::MAX as usize);
+    let Some(cells) = cells else {
+        return Err(Error::Unsupported("more cells, underflow and overflow included, than a ROOT histogram holds (2^31 - 1)".into()));
     };
-    let bins = axis.bins();
-    let (under, over) = (axis.underflow() as usize, axis.overflow());
-    // ROOT's bins + 2 cells from the axis's own: 0 for a flow bin it does not have.
-    let cells = |a: &[f64]| -> Vec<f64> {
-        let mut out = vec![0.0; bins + 2];
-        if under == 1 {
-            out[0] = a[0];
+    let uhi_cells = h.cells(true);
+    let title = title(&h.metadata);
+    let binnings: Vec<write::Axis> = axes.iter().map(|a| a.binning.clone()).collect();
+    let base = |class: [HistogramClass; 3]| {
+        let class = class[dimension - 1];
+        let mut out = match binnings.as_slice() {
+            [x] => write::Histogram::new(class, name, title.as_str(), x.clone()),
+            [x, y] => write::Histogram::new_2d(class, name, title.as_str(), x.clone(), y.clone()),
+            [x, y, z] => write::Histogram::new_3d(class, name, title.as_str(), x.clone(), y.clone(), z.clone()),
+            _ => unreachable!("1 to 3 axes, checked above"),
+        };
+        for (d, a) in axes.iter().enumerate() {
+            out.labels[d] = a.labels.clone();
         }
-        out[1..=bins].copy_from_slice(&a[under..under + bins]);
-        if over {
-            out[bins + 1] = a[under + bins];
-        }
+        [out.x_title, out.y_title, out.z_title] = [0, 1, 2].map(|d| axes.get(d).map(|a| a.title.clone()).unwrap_or_default());
         out
     };
-    let (contents, sumw2) = match &h.storage {
-        Storage::Empty(crate::StorageType::Int | crate::StorageType::Double) => (vec![0.0; bins + 2], vec![]),
-        Storage::Empty(crate::StorageType::Weighted) => (vec![0.0; bins + 2], vec![0.0; bins + 2]),
-        Storage::Int { values } => (cells(&values.iter().map(|&v| v as f64).collect::<Vec<f64>>()), vec![]),
-        Storage::Double { values } => (cells(values), vec![]),
-        Storage::Weighted { values, variances } => (cells(values), cells(variances)),
-        other => {
-            return Err(Error::Unsupported(format!("a {} storage: hep-root 0.3 writes no profiles", other.storage_type().name())));
+    let storage_type = h.storage.storage_type();
+    let zeros = vec![0.0; uhi_cells];
+    use crate::StorageType as T;
+    if matches!(storage_type, T::Mean | T::WeightedMean) {
+        if dimension == 3 {
+            return Err(Error::Unsupported("a mean storage of three axes; ROOT's TProfile3D is not written".into()));
         }
+        let mut profile = match dimension {
+            1 => write::Profile::new(name, title.as_str(), axes[0].binning.clone()),
+            _ => write::Profile::new_2d(name, title.as_str(), axes[0].binning.clone(), axes[1].binning.clone()),
+        };
+        let mut base = base([HistogramClass::TH1D, HistogramClass::TH2D, HistogramClass::TH3D]);
+        let (w, w2, means, variances, weighted) = match &h.storage {
+            Storage::Mean { counts, values, variances } => (counts, counts, values, variances, false),
+            Storage::WeightedMean { sum_of_weights, sum_of_weights_squared, values, variances } => {
+                (sum_of_weights, sum_of_weights_squared, values, variances, true)
+            }
+            _ => (&zeros, &zeros, &zeros, &zeros, storage_type == T::WeightedMean),
+        };
+        let sum_wy: Vec<f64> = (0..uhi_cells).map(|c| w[c] * means[c]).collect();
+        let sum_wy2: Vec<f64> = (0..uhi_cells)
+            .map(|c| {
+                let denominator = if weighted { w[c] - w2[c] / w[c] } else { w[c] - 1.0 };
+                deviations(variances[c], denominator) + w[c] * (means[c] * means[c])
+            })
+            .collect();
+        // Every UHI cell at its ROOT cell, flow bins included, as uproot writes a TProfile.
+        let root = |a: &[f64]| root_cells(&axes, &extents, cells, true, a);
+        base.contents = root(&sum_wy);
+        base.sumw2 = root(&sum_wy2);
+        profile.bin_entries = root(w);
+        profile.bin_sumw2 = if weighted { root(w2) } else { vec![] };
+        // fEntries as uproot sets it: the sum of weights of the bins, flow bins excluded.
+        let in_range = h.select(w, false);
+        base.entries = Some(in_range.iter().sum());
+        profile.histogram = base;
+        return Ok(RootObject::Profile(profile));
+    }
+    // uproot keeps the flow cells only when every axis has both; otherwise all are 0.
+    let flow = axes.iter().all(RootAxis::both_flows);
+    let root = |a: &[f64]| root_cells(&axes, &extents, cells, flow, a);
+    let classes_d = [HistogramClass::TH1D, HistogramClass::TH2D, HistogramClass::TH3D];
+    let mut out = match &h.storage {
+        Storage::Int { values } => {
+            // i64::MAX rounds to 2^63, which is not an i64: the comparison in i128 sees it.
+            if let Some(v) = values.iter().find(|&&v| (v as f64) as i128 != v as i128) {
+                return Err(Error::Unsupported(format!("the int value {v}: hep-root's writer passes contents through f64, which does not hold it exactly")));
+            }
+            let mut out = base([HistogramClass::TH1L, HistogramClass::TH2L, HistogramClass::TH3L]);
+            out.contents = root(&values.iter().map(|&v| v as f64).collect::<Vec<f64>>());
+            out
+        }
+        Storage::Empty(T::Int) => base([HistogramClass::TH1L, HistogramClass::TH2L, HistogramClass::TH3L]),
+        Storage::Double { values } => {
+            let mut out = base(classes_d);
+            out.contents = root(values);
+            out
+        }
+        Storage::Weighted { values, variances } => {
+            let mut out = base(classes_d);
+            out.contents = root(values);
+            out.sumw2 = root(variances);
+            out
+        }
+        Storage::Empty(T::Weighted) => {
+            let mut out = base(classes_d);
+            out.sumw2 = vec![0.0; cells];
+            out
+        }
+        _ => base(classes_d),
     };
-    let label = |m: &crate::Metadata| m.get("label").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    let mut out = write::Histogram::new(HistogramClass::TH1D, name, label(&h.metadata), root_axis);
-    out.x_title = label(&axis.metadata);
-    out.contents = contents;
-    out.sumw2 = sumw2;
-    Ok(out)
+    // fEntries as uproot sets it: the sum of every cell written, flow cells included.
+    out.entries = Some(out.contents.iter().sum());
+    Ok(RootObject::Histogram(out))
 }

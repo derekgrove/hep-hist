@@ -8,7 +8,7 @@ readme = "README.md"
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
 repository = "https://gitlab.cern.ch/dgrove/hep-hist"
 edition = "2021"
-# zip 7.3 needs 1.83 and hep-root 0.3 (the root feature) 1.87; checked with cargo +1.87 test --all-features.
+# zip 7.3 needs 1.83 and hep-root 0.4 (the root feature) 1.87; checked with cargo +1.87 test --all-features.
 rust-version = "1.87"
 license = "MIT"
 
@@ -23,11 +23,15 @@ serde = "1"
 serde_json = "1"
 # Stored (uncompressed) entries only, as uhi writes them; zip 7.4 and later need Rust 1.88.
 zip = { version = "~7.3", default-features = false }
-hep-root = { version = "0.3", optional = true }
+hep-root = { version = "0.4", optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
 
 [[example]]
 name = "root_to_uhi"
+required-features = ["root"]
+
+[[example]]
+name = "uhi_to_root"
 required-features = ["root"]

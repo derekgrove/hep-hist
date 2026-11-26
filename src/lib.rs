@@ -5,8 +5,8 @@
 //! A [`Histogram`] holds [`Axis`] values (regular, variable, string and integer categories, boolean, each with its
 //! flow bins), a [`Storage`] (int, double, weighted, mean, weighted_mean, or empty) whose arrays hold every cell
 //! flow bins included in row-major order, and the `metadata` and `writer_info` maps. With the `root` feature,
-//! `root` converts hep-root's histograms and profiles into histograms, and one-dimensional histograms back into
-//! hep-root's writer. No filling or arithmetic is offered.
+//! `root` converts hep-root's histograms and profiles into histograms, and histograms of one to three axes back
+//! into hep-root's writer, as histograms or profiles. No filling or arithmetic is offered.
 //!
 //! # What reading allocates
 //!
