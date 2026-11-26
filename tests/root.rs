@@ -357,3 +357,20 @@ fn titles_as_hist_and_uproot_give_them() {
     // An empty label is the title: a ROOT object without a title reads back without one.
     assert_eq!(title(&[("name", "h"), ("label", "")]), "");
 }
+
+/// An object beyond what hep-root writes (1 GiB) is refused before its arrays are made: empty storages of 2^27 and
+/// 2^25 bins, which a file of a few hundred bytes can declare, as a histogram (one array) and as a profile (four).
+/// The largest that fits is still converted.
+#[test]
+fn an_object_beyond_hep_roots_limit_is_refused_before_it_is_made() {
+    let empty = |bins: usize, storage: StorageType| Histogram::new(vec![Axis::regular(bins, 0.0, 1.0)], Storage::Empty(storage)).unwrap();
+    for (bins, storage) in [(1 << 27, StorageType::Double), (1 << 27, StorageType::Int), (1 << 26, StorageType::Weighted), (1 << 25, StorageType::WeightedMean), (1 << 26, StorageType::Mean)] {
+        let started = std::time::Instant::now();
+        match to_root(&empty(bins, storage), "big") {
+            Err(Error::Unsupported(reason)) => assert!(reason.contains("more than the 1073741822 bytes hep-root writes in one object"), "{reason}"),
+            other => panic!("{bins} bins of {storage:?}: {:?}", other.map(|o| o.class_name())),
+        }
+        assert!(started.elapsed().as_secs_f64() < 1.0, "{bins} bins of {storage:?} took {:?}", started.elapsed());
+    }
+    assert_eq!(to_root(&empty(1000, StorageType::WeightedMean), "small").unwrap().class_name(), "TProfile");
+}

@@ -78,8 +78,9 @@
 //!
 //! Dropped: the `circular` flag (ROOT has none), the flow cells of a histogram as above, the means of empty profile
 //! cells, the metadata other than `name` and `label`, and `writer_info`. Refused (`Error::Unsupported`): no axis
-//! or more than three, three axes of a mean storage, the axes above, and an int value an `f64` does not hold; hep-root's
-//! writer checks the rest when the object is added (`Error::RootWrite`).
+//! or more than three, three axes of a mean storage, the axes above, an int value an `f64` does not hold, and an
+//! object whose arrays would take more than hep-root writes in one object (`write::MAX_OBJECT_SIZE`, 1 GiB; refused
+//! before any array is made); hep-root's writer checks the rest when the object is added (`Error::RootWrite`).
 //!
 //! ```no_run
 //! use hep_root::{LocalFile, RootFile};
@@ -471,6 +472,21 @@ pub fn to_root(h: &Histogram, name: &str) -> Result<RootObject> {
     let Some(cells) = cells else {
         return Err(Error::Unsupported("more cells, underflow and overflow included, than a ROOT histogram holds (2^31 - 1)".into()));
     };
+    // hep-root writes an object of at most `MAX_OBJECT_SIZE` bytes, and its arrays take 8 bytes a cell each: an
+    // object beyond that is refused here, before any array of it is made (an empty storage of 2^28 cells comes from
+    // a file of a few hundred bytes).
+    let arrays = match h.storage.storage_type() {
+        crate::StorageType::Int | crate::StorageType::Double => 1,
+        crate::StorageType::Weighted => 2,
+        crate::StorageType::Mean => 3,
+        crate::StorageType::WeightedMean => 4,
+    };
+    if cells.checked_mul(8 * arrays).is_none_or(|bytes| bytes > write::MAX_OBJECT_SIZE) {
+        return Err(Error::Unsupported(format!(
+            "{cells} cells in {arrays} arrays of 8 bytes a cell: more than the {} bytes hep-root writes in one object",
+            write::MAX_OBJECT_SIZE
+        )));
+    }
     let uhi_cells = h.cells(true);
     let title = title(&h.metadata);
     let binnings: Vec<write::Axis> = axes.iter().map(|a| a.binning.clone()).collect();
