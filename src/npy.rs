@@ -13,6 +13,8 @@ use crate::storage::ArrayRef;
 const MAGIC: &[u8] = b"\x93NUMPY";
 /// Longer headers than this are refused (NumPy itself refuses those above 10,000 bytes by default).
 const MAX_HEADER: usize = 65_536;
+/// NumPy's own limit on the number of dimensions; a UHI array has at most `MAX_AXES` (64) of them.
+const MAX_DIMS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
@@ -46,13 +48,17 @@ pub(crate) fn read(bytes: &[u8], at: &str) -> Result<Array> {
     let header = std::str::from_utf8(header).map_err(|_| bad("the .npy header is not text".into()))?;
     let (descr, fortran, shape) = parse_header(header).map_err(|r| bad(format!("{r} in the .npy header {:?}", header.trim_end())))?;
     let (kind, size, big_endian) = dtype(&descr).ok_or_else(|| Error::Unsupported(format!("{at}: .npy dtype {descr:?}")))?;
+    if shape.len() > MAX_DIMS {
+        return Err(bad(format!("an array of {} dimensions (at most {MAX_DIMS})", shape.len())));
+    }
+    // Every product of dimensions below is at most `count`, unless `count` is 0 (and then nothing is reordered).
     let count = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).ok_or_else(|| bad(format!("the shape {shape:?} overflows")))?;
     let data = &bytes[header_start + header_len..];
     if count.checked_mul(size) != Some(data.len()) {
         return Err(bad(format!("{} bytes of data for shape {shape:?} of {descr} ({count} numbers of {size} bytes)", data.len())));
     }
     let numbers = decode(data, kind, size, big_endian);
-    let numbers = if fortran && shape.len() > 1 {
+    let numbers = if fortran && shape.len() > 1 && count > 0 {
         match numbers {
             Numbers::Int(v) => Numbers::Int(fortran_to_c(&v, &shape)),
             Numbers::Float(v) => Numbers::Float(fortran_to_c(&v, &shape)),
@@ -153,11 +159,12 @@ fn decode(data: &[u8], kind: Kind, size: usize, big_endian: bool) -> Numbers {
     }
 }
 
-/// Fortran order (first axis fastest) to C order (last axis fastest).
+/// Fortran order (first axis fastest) to C order (last axis fastest), for `data.len()` the product of `shape`,
+/// which is not 0: the strides, products of dimensions, are then at most `data.len()`.
 fn fortran_to_c<T: Copy + Default>(data: &[T], shape: &[usize]) -> Vec<T> {
     let mut strides = vec![1usize; shape.len()];
     for d in (0..shape.len() - 1).rev() {
-        strides[d] = strides[d + 1] * shape[d + 1];
+        strides[d] = strides[d + 1].saturating_mul(shape[d + 1]);
     }
     let mut out = vec![T::default(); data.len()];
     let mut index = vec![0usize; shape.len()];

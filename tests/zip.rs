@@ -97,7 +97,12 @@ fn errors_name_the_entry_and_the_array() {
         read_error(&[("h_storage_values.npy", &good), ("h.json", twice.as_bytes())]),
         r#"h.json:storage.variances: the zip entry "h_storage_values.npy" is the array of an earlier key too"#
     );
-    let cases: [(Vec<u8>, &str); 8] = [
+    // A Fortran-ordered shape with a 0 among dimensions whose product overflows: no numbers, so no reordering.
+    let huge = "{'descr': '<f8', 'fortran_order': True, 'shape': (0, 4294967296, 4294967296, 4294967296), }";
+    let many = format!("{{'descr': '<f8', 'fortran_order': True, 'shape': ({}), }}", ["1"; 65].join(", "));
+    let cases: [(Vec<u8>, &str); 10] = [
+        (npy(huge, &[]), "an array of shape [0, 4294967296, 4294967296, 4294967296] for axes of lengths [1] (flow bins included)"),
+        (npy(&many, &one), "an array of 65 dimensions (at most 64)"),
         (b"not an array".to_vec(), "not a .npy array (no \\x93NUMPY magic string)"),
         (npy("{'descr': '<f8', 'fortran_order': False, 'shape': (2,), }", &one), "8 bytes of data for shape [2] of <f8 (2 numbers of 8 bytes)"),
         (npy("{'descr': '<f8', 'fortran_order': False, }", &one), "descr, fortran_order or shape missing in the .npy header \"{'descr': '<f8', 'fortran_order': False, }\""),

@@ -97,3 +97,42 @@ fn npy_entries_corrupted_behind_valid_checksums() {
     }
     assert!(errors > 1000, "{errors}");
 }
+
+/// Shapes whose dimensions are 0, small, or near and beyond `usize::MAX`, in both orders, with 0 to 3 numbers of
+/// data: the arithmetic on dimensions taken from the file never overflows (this runs in a debug build).
+#[test]
+fn npy_shapes_with_extreme_dimensions() {
+    let json = br#"{"uhi_schema": 1, "axes": [{"type": "boolean"}], "storage": {"type": "double", "values": "h_storage_values.npy"}}"#;
+    let dims = ["0", "1", "2", "3", "4294967296", "9223372036854775808", "18446744073709551615", "18446744073709551616"];
+    let mut shapes: Vec<Vec<&str>> = vec![vec![]];
+    for len in 1..=4 {
+        let mut next = vec![];
+        for s in shapes.iter().filter(|s| s.len() == len - 1) {
+            next.extend(dims.iter().map(|d| [s.as_slice(), &[*d]].concat()));
+        }
+        shapes.extend(next);
+    }
+    let mut cases = 0;
+    for shape in &shapes {
+        for fortran in ["True", "False"] {
+            for numbers in 0..4usize {
+                let header = format!("{{'descr': '<f8', 'fortran_order': {fortran}, 'shape': ({},), }}", shape.join(", "));
+                let mut npy = b"\x93NUMPY\x01\x00".to_vec();
+                npy.extend_from_slice(&(header.len() as u16).to_le_bytes());
+                npy.extend_from_slice(header.as_bytes());
+                npy.extend(std::iter::repeat_n(0u8, 8 * numbers));
+                let mut z = ::zip::ZipWriter::new(Cursor::new(Vec::new()));
+                let options = ::zip::write::SimpleFileOptions::default().compression_method(::zip::CompressionMethod::Stored);
+                z.start_file("h_storage_values.npy", options).unwrap();
+                z.write_all(&npy).unwrap();
+                z.start_file("h.json", options).unwrap();
+                z.write_all(json).unwrap();
+                let read = zip::read(Cursor::new(z.finish().unwrap().into_inner()));
+                // Only the shape (2,) with two numbers fits the boolean axis.
+                assert_eq!(read.is_ok(), shape == &["2"] && numbers == 2, "{header} with {numbers} numbers");
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, shapes.len() * 8);
+}
