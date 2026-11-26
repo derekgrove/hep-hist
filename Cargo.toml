@@ -20,7 +20,9 @@ root = ["dep:hep-root"]
 thiserror = "2"
 # serde: the visitor through which serde_json builds the reader's compact tree (src/tree.rs).
 serde = "1"
-serde_json = "1"
+# float_roundtrip: every number is read as the nearest f64, as Python's float() reads it (without it, about 1 in
+# 100 numbers of 16 or 17 digits is read 1 ulp off).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # Stored (uncompressed) entries only, as uhi writes them; zip 7.4 and later need Rust 1.88.
 zip = { version = "~7.3", default-features = false }
 hep-root = { version = "0.4", optional = true }

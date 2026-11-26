@@ -8,6 +8,13 @@
 //! the text; the writer is this module's own, since `serde_json` writes non-finite numbers as `null`, which the
 //! schema does not allow.
 //!
+//! Numbers keep their bits both ways. Each number of the text is read as the `f64` nearest to it (the one Python's
+//! `float()` gives; serde_json's `float_roundtrip`), and each `f64` is written with the fewest digits that read back
+//! as it, always with a fraction or an exponent (`1.0`, `5e-324`), so that Python reads a float. An integer in the
+//! text is read as an integer where the schema allows one (int storages, integer categories, metadata) and as the
+//! `f64` nearest to it elsewhere. The bounds of boost-histogram's Integer axis are the one place a float is written
+//! as an integer: see [`Axis::integer_bounds`].
+//!
 //! ```
 //! use hep_hist::{json, Axis, Histogram, Storage};
 //!
@@ -602,10 +609,18 @@ pub(crate) fn write_histogram(out: &mut String, h: &Histogram, sink: &mut Sink<'
         };
         match &axis.kind {
             AxisKind::Regular { bins, lower, upper, underflow, overflow, circular } => {
+                // boost-histogram passes the bounds of its Integer axis to `axis.Integer`, which takes ints only.
+                let bounds = axis.integer_bounds();
                 out.push_str(",\"lower\":");
-                push_f64(out, *lower);
+                match bounds {
+                    Some((l, _)) => out.push_str(&l.to_string()),
+                    None => push_f64(out, *lower),
+                }
                 out.push_str(",\"upper\":");
-                push_f64(out, *upper);
+                match bounds {
+                    Some((_, u)) => out.push_str(&u.to_string()),
+                    None => push_f64(out, *upper),
+                }
                 out.push_str(&format!(",\"bins\":{bins}"));
                 flags(out, *underflow, *overflow, *circular);
             }

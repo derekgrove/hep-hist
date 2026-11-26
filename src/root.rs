@@ -31,8 +31,8 @@
 //! makes it from the UHI histogram), as PyROOT 6.38 reads it; where uproot cannot write the object, it is the form
 //! that `Histogram::try_from` reads back as the same histogram, as far as ROOT can hold it.
 //!
-//! - Class: `int` becomes `TH1L`, `TH2L` or `TH3L` (uproot 5.7.5 cannot write an int storage: its dtype check fails
-//!   on big-endian int64; this class reads back as `int`), each value one that an `f64` holds exactly (all up to
+//! - Class: `int` becomes `TH1L`, `TH2L` or `TH3L` (uproot 5.7.8 cannot write an int storage: "no TH1* subclasses
+//!   correspond to TArrayL"; this class reads back as `int`), each value one that an `f64` holds exactly (all up to
 //!   2^53, and beyond that the multiples of powers of two), since hep-root's writer holds contents as `f64`
 //!   (refused otherwise); `double` a `TH1D`, `TH2D` or `TH3D` without `fSumw2`, `weighted` one
 //!   with `fSumw2`, the variances. An empty storage gives zero contents (and a zero `fSumw2` when `weighted`).
@@ -59,10 +59,16 @@
 //!   included, as uproot writes `values(flow=False)` between zeros then. A profile keeps every cell, at its ROOT
 //!   position (the flow bin of a category axis as ROOT's overflow), and a ROOT cell the axes do not have is 0, as
 //!   uproot places them (it fails on a regular axis without a flow bin, which is placed the same way).
-//! - The title is the `label` metadata, or else `name`; an axis title the axis's `label`, or else its `name`, or
-//!   else empty; a label that is there but empty is the title, so that `try_from` reads the labels back, empty
-//!   ones too. uproot takes the title from `name` (hist has no title), and an axis title from hist's axis label,
-//!   which is the axis's name when its label is empty or missing, and `Axis 0` without either.
+//! - The title is the histogram's `label` metadata, or else its `name`, or else empty. A `label` that is there
+//!   but empty is the title, so that a ROOT object with an empty title (which `try_from` reads as an empty
+//!   `label`) is written back with it. hist writes a histogram's `name` and `label` only when they are set, so a
+//!   histogram with a name only gets its name, as uproot writes it; one with a label gets the label, where
+//!   uproot writes the name (a `hist` object has no title).
+//! - An axis title is the axis's `label` when it is not empty, or else its `name`: what hist's `axis.label`
+//!   returns, and what uproot writes. hist writes `{"name": "pt", "label": ""}` for an axis without a label (the
+//!   title `pt`) and `{"name": "", "label": "Axis 0"}` for one without a name (the title `Axis 0`). The names
+//!   `xaxis`, `yaxis` and `zaxis`, which `try_from` gives every axis read from ROOT, give no title, so that a ROOT
+//!   axis without a title is written back without one.
 //! - `fEntries` as uproot sets it: for a histogram the sum of the cells written, flow cells included; for a profile
 //!   the sum of the entries of its bins, flow bins excluded. The other statistics (`fTsumw`, `fTsumw2`, `fTsumwx`,
 //!   ...) are those ROOT's `TH1::ResetStats` computes from the bins (hep-root computes them as `GetStats` does).
@@ -345,11 +351,23 @@ pub fn add(directory: &mut write::Directory, name: &str, h: &Histogram) -> Resul
     to_root(h, name)?.add_to(directory)
 }
 
-/// A title from metadata: the `label` when there is one (even empty, as `try_from` sets it from an empty ROOT
+/// The object's title: the `label` when there is one, even empty (as `try_from` sets it from an empty ROOT
 /// title), or else the `name`, or else nothing.
 fn title(metadata: &crate::Metadata) -> String {
     let text = |key: &str| metadata.get(key).and_then(|v| v.as_str()).map(String::from);
     text("label").or_else(|| text("name")).unwrap_or_default()
+}
+
+/// An axis title: the `label` when it is not empty, or else the `name` (what hist's `axis.label` gives), except
+/// that ROOT's own axis names `xaxis`, `yaxis` and `zaxis`, which `try_from` gives every axis from ROOT, give no
+/// title.
+fn axis_title(metadata: &crate::Metadata) -> String {
+    let text = |key: &str| metadata.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    match (text("label"), text("name")) {
+        (Some(label), _) => label.to_string(),
+        (None, Some("xaxis" | "yaxis" | "zaxis")) | (None, None) => String::new(),
+        (None, Some(name)) => name.to_string(),
+    }
 }
 
 /// A ROOT axis of `h`: its binning, its labels, and how its UHI cells sit among ROOT's `bins + 2`.
@@ -384,7 +402,7 @@ impl RootAxis {
             AxisKind::CategoryInt { categories, .. } => (counting(categories.len()), categories.iter().enumerate().map(|(k, c)| (k + 1, c.to_string())).collect()),
             AxisKind::Boolean => (counting(2), vec![]),
         };
-        let title = title(&axis.metadata);
+        let title = axis_title(&axis.metadata);
         Ok(RootAxis { binning, labels, title, bins: axis.bins(), underflow: axis.underflow(), overflow: axis.overflow() })
     }
 

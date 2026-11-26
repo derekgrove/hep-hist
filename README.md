@@ -14,6 +14,12 @@ underflow, overflow, circular or flow flags and its own `metadata` and `writer_i
 the storage holds all cells, flow bins included, in row-major order (the last axis fastest), as hist's
 `values(flow=True)` returns them. No filling or arithmetic is offered.
 
+Numbers keep their bits between Rust and Python: each number of a JSON text is read as Python's `float()` reads it,
+and each one written is read back by Python as the same `f64`. What boost-histogram and hist keep in `writer_info`
+(transforms, growth, the `AtomicInt64` and `Unlimited` storages, the Integer axis) is kept and written back, so they
+rebuild the same histogram; `Axis::integer` makes boost-histogram's Integer axis (`hist.axis.Integer`), whose
+bounds are written as JSON integers, as boost-histogram needs them.
+
 ```rust
 use hep_hist::{json, Axis, Histogram, Storage};
 
@@ -97,7 +103,7 @@ A file can make the reader allocate the following, and nothing else of a size th
 A histogram has at most `MAX_AXES` (64) axes and `MAX_CELLS` (2^28) cells, flow bins included; a dense storage
 of that many cells is read only from a file that holds all its numbers. Measured: a 16 MB JSON file of one
 `weighted_mean` histogram of 1,000,000 cells is read with a peak of 52 MB, whether its variances are numbers or
-`NaN`.
+`NaN`; a 74 MB one whose numbers have 16 or 17 significant digits, with a peak of 110 MB.
 
 Not implemented: the HDF5 form and the ROOT (RNTuple) form of the specification, which are out of scope; writing
 sparse storages (they are written dense); reading compressed zip entries.

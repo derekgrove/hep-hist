@@ -44,6 +44,33 @@ impl Axis {
         Axis::new(AxisKind::Regular { bins, lower, upper, underflow: true, overflow: true, circular: false })
     }
 
+    /// boost-histogram's `Integer` axis (hist's `hist.axis.Integer`): one bin per integer from `lower` to `upper - 1`,
+    /// with underflow and overflow, not circular. In UHI it is a regular axis of `upper - lower` bins whose
+    /// `writer_info` marks it (`{"boost-histogram": {"orig_type": "Integer"}}`), and whose bounds are written as JSON
+    /// integers, as boost-histogram writes and reads them (see [`Axis::integer_bounds`]). `upper <= lower` gives an
+    /// axis without bins, which `Histogram::new` refuses.
+    pub fn integer(lower: i32, upper: i32) -> Self {
+        let bins = (i64::from(upper) - i64::from(lower)).max(0) as usize;
+        let mut axis = Axis::regular(bins, f64::from(lower), f64::from(upper));
+        axis.writer_info.insert("boost-histogram".into(), [("orig_type".to_string(), MetadataValue::from("Integer"))].into());
+        axis
+    }
+
+    /// The bounds of a regular axis that boost-histogram wrote as an `Integer` axis, as the integers they are: when
+    /// `writer_info` holds `{"boost-histogram": {"orig_type": "Integer"}}`, `lower` and `upper` are whole numbers of
+    /// at most 2^53 in size (so the `f64` holds them exactly) and `bins` is `upper - lower`, which boost-histogram
+    /// checks before it builds the axis. The JSON and zip writers write these two
+    /// as JSON integers (`0`, not `0.0`), since boost-histogram's reader passes them to `axis.Integer`, which
+    /// refuses floats; any other regular axis's bounds are written as floats.
+    pub fn integer_bounds(&self) -> Option<(i64, i64)> {
+        let AxisKind::Regular { bins, lower, upper, .. } = self.kind else { return None };
+        let marked = self.writer_info.get("boost-histogram").and_then(|m| m.get("orig_type")).and_then(MetadataValue::as_str) == Some("Integer");
+        const EXACT: f64 = 9_007_199_254_740_992.0; // 2^53
+        let whole = |x: f64| x.fract() == 0.0 && x.abs() <= EXACT;
+        let (l, u) = (lower as i64, upper as i64);
+        (marked && whole(lower) && whole(upper) && u.checked_sub(l) == Some(bins as i64)).then_some((l, u))
+    }
+
     /// The bins between consecutive `edges`, with underflow and overflow, not circular.
     pub fn variable(edges: impl Into<Vec<f64>>) -> Self {
         Axis::new(AxisKind::Variable { edges: edges.into(), underflow: true, overflow: true, circular: false })
@@ -105,8 +132,12 @@ impl Axis {
     }
 
     /// The `bins + 1` edges of a regular or variable axis (`None` for the others). A regular axis's edge `i` is
-    /// `(1 - z) * lower + z * upper` with `z = i / bins`, as boost-histogram computes it (`[lower]` without bins).
+    /// `(1 - z) * lower + z * upper` with `z = i / bins`, as boost-histogram computes it (`[lower]` without bins);
+    /// an Integer axis's (see [`Axis::integer_bounds`]) is `lower + i`, as boost-histogram's Integer axis gives it.
     pub fn edges(&self) -> Option<Vec<f64>> {
+        if let (Some((lower, _)), AxisKind::Regular { bins, .. }) = (self.integer_bounds(), &self.kind) {
+            return Some((0..=*bins as i64).map(|i| (lower + i) as f64).collect());
+        }
         match &self.kind {
             AxisKind::Regular { bins: 0, lower, .. } => Some(vec![*lower]),
             AxisKind::Regular { bins, lower, upper, .. } => Some(

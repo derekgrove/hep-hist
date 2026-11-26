@@ -34,7 +34,7 @@
 //! A histogram has at most `MAX_AXES` (64) axes and `MAX_CELLS` (2^28) cells, flow bins included; a dense storage
 //! of that many cells is read only from a file that holds all its numbers. Measured: a 16 MB JSON file of one
 //! `weighted_mean` histogram of 1,000,000 cells is read with a peak of 52 MB, whether its variances are numbers or
-//! `NaN`.
+//! `NaN`; a 74 MB one whose numbers have 16 or 17 significant digits, with a peak of 110 MB.
 #![forbid(unsafe_code)]
 
 mod array;

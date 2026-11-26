@@ -3,12 +3,15 @@
 //!
 //!     cargo run --features root --example uhi_to_root -- write <dir>
 //!     cargo run --features root --example uhi_to_root -- back <dir>
+//!     cargo run --features root --example uhi_to_root -- filled <dir>
 //!
 //! `write` makes `<dir>` and writes `catalogue.json` (every case, named), `hephist.root` (those `to_root` converts)
 //! and `refused.txt` (the others, with the reason). `back` reads `hephist.root` with hep-root, converts each object
 //! with `Histogram::try_from`, and compares it with the histogram of `catalogue.json` it was made from, as the
 //! `root` module documents the round trip: every cell ROOT keeps, exactly for histograms and to 1e-12 relative for
-//! the means and variances of profiles, which ROOT stores as sums.
+//! the means and variances of profiles, which ROOT stores as sums. `filled` makes `<dir>` and writes the histograms
+//! of `tests/vectors/python/filled.json` (made by hist) that `to_root` converts as `filled.root`, for
+//! `tests/vectors/compare_titles.py`.
 
 use std::collections::BTreeMap;
 
@@ -261,11 +264,31 @@ fn back(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn filled(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir(dir)?;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/python/filled.json");
+    let histograms = hep_hist::json::from_str_named(&std::fs::read_to_string(path)?)?;
+    let mut out = hep_root::write::Directory::new();
+    let mut written = 0;
+    for (name, h) in &histograms {
+        match hep_hist::root::add(&mut out, name, h) {
+            Ok(()) => written += 1,
+            Err(e) => println!("not written: {name}: {e}"),
+        }
+    }
+    let mut options = hep_root::write::Options::default();
+    (options.uuid, options.time) = (Some([7; 16]), Some(1_767_225_600));
+    out.write_file(dir.join("filled.root"), &options)?;
+    println!("{written} of {} histograms of filled.json written to filled.root", histograms.len());
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [_, "write", dir] => write(std::path::Path::new(dir)),
         [_, "back", dir] => back(std::path::Path::new(dir)),
-        _ => Err("usage: uhi_to_root write|back <dir>".into()),
+        [_, "filled", dir] => filled(std::path::Path::new(dir)),
+        _ => Err("usage: uhi_to_root write|back|filled <dir>".into()),
     }
 }

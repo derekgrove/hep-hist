@@ -173,3 +173,45 @@ fn npy_entries_are_written_as_numpy_writes_them() {
     // 13 one-dimensional axis kinds x (1 + 1 + 2 + 3 + 4 arrays) + the 3 variable axes' edges x 5 storages.
     assert_eq!(compared, 13 * 11 + 3 * 5);
 }
+
+/// The filled set (hist histograms filled with pseudo-random numbers): the JSON text and the `.npy` bytes Python
+/// wrote give the same numbers, bit for bit, so each number of the text is read as Python's `float()` reads it.
+#[test]
+fn filled_histograms_read_the_same_from_json_and_zip() {
+    let from_json = json::from_str_named(&text("filled.json")).unwrap();
+    let from_zip = zip::read_file(vector("filled.zip")).unwrap();
+    assert_eq!(from_json.keys().collect::<Vec<_>>(), from_zip.keys().collect::<Vec<_>>());
+    assert_eq!(from_json.len(), 37);
+    let (mut numbers, mut inexact) = (0, 0);
+    for (name, a) in &from_json {
+        let b = &from_zip[name];
+        assert_eq!(a.storage.storage_type(), b.storage.storage_type(), "{name}");
+        for ((key, x), (_, y)) in a.storage.arrays().iter().zip(b.storage.arrays()) {
+            let f64s = |a: &hep_hist::ArrayRef| match a {
+                hep_hist::ArrayRef::Int(v) => v.iter().map(|&i| i as f64).collect::<Vec<_>>(),
+                hep_hist::ArrayRef::Float(v) => v.to_vec(),
+            };
+            let (x, y) = (f64s(x), f64s(&y));
+            assert_eq!(x.len(), y.len(), "{name} {key}");
+            for (p, q) in x.iter().zip(&y) {
+                assert!(p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan()), "{name} {key}: {p:?} from JSON, {q:?} from .npy");
+                numbers += 1;
+                // Numbers that are not short binary fractions, which the catalogue lacks.
+                inexact += usize::from((p * 1024.0).fract() != 0.0);
+            }
+        }
+        for (i, (p, q)) in a.axes.iter().zip(&b.axes).enumerate() {
+            let bits = |e: Option<Vec<f64>>| e.map(|e| e.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+            assert_eq!(bits(p.edges()), bits(q.edges()), "{name} axes[{i}]");
+            assert_eq!((&p.metadata, &p.writer_info), (&q.metadata, &q.writer_info), "{name} axes[{i}]");
+        }
+        assert_eq!((&a.metadata, &a.writer_info), (&b.metadata, &b.writer_info), "{name}");
+    }
+    assert!(numbers == 735 && inexact == 381, "{numbers} numbers, {inexact} inexact");
+    // hist's Integer axes keep their mark, and so their integer bounds.
+    let integer = &from_json["integer"].axes[0];
+    assert_eq!(integer.integer_bounds(), Some((0, 6)));
+    assert_eq!(integer.writer_info["boost-histogram"]["orig_type"].as_str(), Some("Integer"));
+    let rewritten = json::to_string(&from_json["integer"]).unwrap();
+    assert!(rewritten.contains(r#""lower":0,"upper":6,"bins":6"#), "{rewritten}");
+}

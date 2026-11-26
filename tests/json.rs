@@ -219,3 +219,126 @@ fn sparse_storages_fill_in_at_most_max_cells_numbers_per_file() {
         "sum_of_weights_squared": [1], "values": [1], "variances": [1]}}"#;
     assert_eq!(error(text), "storage: the sparse storages of this file fill in more than 268435456 numbers (268435456 cells x 4 arrays here)");
 }
+
+/// Numbers that serde_json without `float_roundtrip` reads 1 ulp off (seen in a file hist wrote), with the bits
+/// Python's `float()` gives them.
+#[test]
+fn numbers_are_read_correctly_rounded() {
+    for (text, bits) in [
+        ("1230.5934961817113", 0x4093_3a5f_bd76_8b01_u64),
+        ("954.3116007441363", 0x408d_d27e_2887_ebcc),
+        ("954.3116007441364", 0x408d_d27e_2887_ebcd),
+        ("1230.593496181711", 0x4093_3a5f_bd76_8b00),
+        // The halfway case between 1 and the next double rounds to even, and one digit more rounds up.
+        ("1.00000000000000011102230246251565404236316680908203125", 0x3ff0_0000_0000_0000),
+        ("1.00000000000000011102230246251565404236316680908203126", 0x3ff0_0000_0000_0001),
+        ("2.2250738585072011e-308", 0x000f_ffff_ffff_ffff),
+        ("4.9e-324", 1),
+        ("1.7976931348623157e308", 0x7fef_ffff_ffff_ffff),
+    ] {
+        let h = json::from_str(&with_axis(REGULAR, &format!(r#"{{"type": "double", "values": [{text}, 0, 0, 0]}}"#))).unwrap();
+        let Storage::Double { values } = &h.storage else { panic!() };
+        assert_eq!(values[0].to_bits(), bits, "{text}");
+        let h = json::from_str(&format!(
+            r#"{{"uhi_schema": 1, "metadata": {{"x": {text}}}, "axes": [{{"type": "variable", "edges": [-1e308, {text}],
+                "underflow": false, "overflow": false, "circular": false}}], "storage": {{"type": "int"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(h.metadata["x"], MetadataValue::Float(f64::from_bits(bits)), "{text}");
+        assert_eq!(h.axes[0].edges().unwrap()[1].to_bits(), bits, "{text}");
+    }
+}
+
+/// Every finite f64 written by `to_string` is read back by `from_str` as the same bits: pseudo-random bit patterns
+/// (every exponent, subnormals), and the extremes, in a storage, the bounds of a regular axis, edges and metadata.
+#[test]
+fn written_numbers_read_back_bit_for_bit() {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        // xorshift64*
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    };
+    let mut numbers = vec![
+        0.0,
+        -0.0,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        f64::from_bits(0x000f_ffff_ffff_ffff),
+        f64::MAX,
+        f64::MIN,
+        f64::EPSILON,
+        0.1,
+        1.0 / 3.0,
+        123_456_789_012_345_680.0,
+    ];
+    while numbers.len() < 200_000 {
+        let x = f64::from_bits(next());
+        if x.is_finite() {
+            numbers.push(x);
+        }
+        // Subnormals, which random bits rarely give.
+        numbers.push(f64::from_bits((next() >> 12) | (next() & (1 << 63))));
+    }
+    let n = numbers.len();
+    let h = Histogram::new(vec![Axis::new(AxisKind::Regular { bins: n - 2, lower: -1.0, upper: 1.0, underflow: true, overflow: true, circular: false })], Storage::Double { values: numbers.clone() })
+        .unwrap();
+    let back = json::from_str(&json::to_string(&h).unwrap()).unwrap();
+    let Storage::Double { values } = &back.storage else { panic!() };
+    let differ = values.iter().zip(&numbers).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    assert_eq!(differ, 0, "{differ} of {n} numbers read back differently");
+    // Bounds, edges and metadata go through the same writer and reader.
+    for pair in numbers.chunks(2).take(5000) {
+        let (a, b) = (pair[0].min(pair[1]), pair[0].max(pair[1]));
+        if a == b {
+            continue;
+        }
+        let h = Histogram::new(vec![Axis::new(AxisKind::Regular { bins: 1, lower: a, upper: b, underflow: false, overflow: false, circular: false }), Axis::variable([a, b])], Storage::Empty(StorageType::Double))
+            .unwrap()
+            .with_metadata("x", a);
+        let back = json::from_str(&json::to_string(&h).unwrap()).unwrap();
+        assert_eq!(back.axes[0].kind, h.axes[0].kind);
+        assert_eq!(back.axes[1].edges().unwrap().iter().map(|x| x.to_bits()).collect::<Vec<_>>(), [a.to_bits(), b.to_bits()]);
+        assert_eq!(back.metadata["x"], MetadataValue::Float(a));
+    }
+}
+
+/// boost-histogram's Integer axis: its bounds are written as JSON integers, which `axis.Integer` needs; any other
+/// regular axis's as floats.
+#[test]
+fn integer_axes_have_integer_bounds() {
+    let axes = |h: &Histogram| {
+        let text = json::to_string(h).unwrap();
+        let start = text.find("\"axes\":").unwrap();
+        text[start..text.find(",\"storage\"").unwrap()].to_string()
+    };
+    let h = Histogram::zeros(vec![Axis::integer(-2, 3)], StorageType::Int).unwrap();
+    assert_eq!(
+        axes(&h),
+        r#""axes":[{"type":"regular","lower":-2,"upper":3,"bins":5,"underflow":true,"overflow":true,"circular":false,"writer_info":{"boost-histogram":{"orig_type":"Integer"}}}]"#
+    );
+    assert_eq!(h.axes[0].integer_bounds(), Some((-2, 3)));
+    assert_eq!(h.axes[0].edges().unwrap(), [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0]);
+    // Read back: the same axis, the bounds as f64.
+    assert_eq!(json::from_str(&json::to_string(&h).unwrap()).unwrap().axes, h.axes);
+    // The extremes of i32.
+    let h = Histogram::zeros(vec![Axis::integer(i32::MAX - 1, i32::MAX), Axis::integer(i32::MIN, i32::MIN + 2)], StorageType::Int).unwrap();
+    assert!(axes(&h).contains(r#""lower":2147483646,"upper":2147483647,"bins":1"#));
+    assert!(axes(&h).contains(r#""lower":-2147483648,"upper":-2147483646,"bins":2"#));
+    // Without the mark, or with bounds that are not whole, the bounds are floats.
+    let h = Histogram::zeros(vec![Axis::regular(5, -2.0, 3.0)], StorageType::Int).unwrap();
+    assert!(axes(&h).contains(r#""lower":-2.0,"upper":3.0"#));
+    let mut axis = Axis::integer(0, 2);
+    axis.kind = AxisKind::Regular { bins: 2, lower: 0.5, upper: 2.5, underflow: true, overflow: true, circular: false };
+    let h = Histogram::zeros(vec![axis], StorageType::Int).unwrap();
+    assert!(axes(&h).contains(r#""lower":0.5,"upper":2.5"#));
+    // Marked, but bins is not upper - lower: floats (boost-histogram refuses it either way).
+    let mut axis = Axis::integer(0, 2);
+    axis.kind = AxisKind::Regular { bins: 4, lower: 0.0, upper: 2.0, underflow: true, overflow: true, circular: false };
+    assert_eq!(axis.integer_bounds(), None);
+    // An Integer axis without bins is refused, as any regular axis without bins.
+    assert!(Histogram::zeros(vec![Axis::integer(3, 3)], StorageType::Int).is_err());
+}

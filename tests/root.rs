@@ -318,3 +318,42 @@ fn what_root_cannot_hold_is_refused() {
     let e = hep_hist::root::add(&mut hep_root::write::Directory::new(), "a/b", &zeros(vec![Axis::boolean()], StorageType::Double)).unwrap_err();
     assert!(matches!(e, Error::RootWrite(_)), "{e}");
 }
+
+/// Titles from hist's metadata: an axis title is the label when it is not empty, otherwise the name, but ROOT's own
+/// axis names give none; the object's title is the label, even empty, otherwise the name.
+#[test]
+fn titles_as_hist_and_uproot_give_them() {
+    let axis_title = |name: Option<&str>, label: Option<&str>| {
+        let mut axis = Axis::regular(1, 0.0, 1.0);
+        if let Some(n) = name {
+            axis = axis.with_metadata("name", n);
+        }
+        if let Some(l) = label {
+            axis = axis.with_metadata("label", l);
+        }
+        let h = Histogram::zeros(vec![axis], StorageType::Double).unwrap();
+        written_and_read(&h).histogram_at("back").unwrap().x_axis.title
+    };
+    // hist: an axis with a name and no label, one with neither (hist names it "Axis 0"), one with both.
+    assert_eq!(axis_title(Some("pt"), Some("")), "pt");
+    assert_eq!(axis_title(Some(""), Some("Axis 0")), "Axis 0");
+    assert_eq!(axis_title(Some("pt"), Some("p_T [GeV]")), "p_T [GeV]");
+    assert_eq!(axis_title(Some("pt"), None), "pt");
+    assert_eq!(axis_title(None, None), "");
+    // From ROOT, through try_from: no title, and a title.
+    assert_eq!(axis_title(Some("xaxis"), Some("")), "");
+    assert_eq!(axis_title(Some("yaxis"), None), "");
+    assert_eq!(axis_title(Some("xaxis"), Some("m [GeV]")), "m [GeV]");
+    let title = |metadata: &[(&str, &str)]| {
+        let mut h = Histogram::zeros(vec![Axis::boolean()], StorageType::Double).unwrap();
+        for (k, v) in metadata {
+            h = h.with_metadata(k, *v);
+        }
+        written_and_read(&h).histogram_at("back").unwrap().title
+    };
+    assert_eq!(title(&[]), "");
+    assert_eq!(title(&[("name", "jets")]), "jets");
+    assert_eq!(title(&[("name", "jets"), ("label", "Jet p_T")]), "Jet p_T");
+    // An empty label is the title: a ROOT object without a title reads back without one.
+    assert_eq!(title(&[("name", "h"), ("label", "")]), "");
+}

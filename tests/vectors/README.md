@@ -18,6 +18,12 @@ Every file here is synthetic and made by a script next to it. Versions used:
   none (1), times the five storages, each array's number at position k a simple function of k, exact in binary.
   boost-histogram wrote them through `uhi.io.json.default` and `uhi.io.zip.write`; the zip holds Fortran-ordered
   arrays, as boost-histogram returns them.
+- `filled.json` (25 kB) and `filled.zip` (45 kB): 37 `hist.Hist` histograms of every axis kind hist has (Regular,
+  Variable, Integer, StrCategory, IntCategory, Boolean; log, sqrt and pow transforms; growing, circular, without
+  some or all flow bins; named, labelled and neither) and every storage (Int64, Double, Weight, Mean, WeightedMean,
+  AtomicInt64, Unlimited, and one written without its numbers), filled with pseudo-random samples and weights from a
+  fixed seed, so that their numbers have 16 and 17 significant digits; hist's own metadata of each, as it writes it
+  (`{"name": "pt", "label": ""}` for an axis without a label).
 - `nan.json`: a `weighted_mean` histogram filled by boost-histogram, whose empty cell has the variance `NaN`.
 - `hist.json`: a `hist.Hist` with a histogram and axis name and label, `Int64` storage, filled into every kind of
   bin.
@@ -29,7 +35,8 @@ Every file here is synthetic and made by a script next to it. Versions used:
 - `deflated.zip`: an archive written with `ZIP_DEFLATED`, which hep-hist refuses by name.
 
 `tests/python.rs` reads all of them: the 95 histograms of both files equal the catalogue (axes, metadata and every
-number), the others equal values worked out by hand, and the `.npy` entries hep-hist writes for the 158 arrays of
+number), the 735 numbers of the filled set read from `filled.json` are bit for bit those of the `.npy` entries of
+`filled.zip` (381 of them are not multiples of 1/1024), the others equal values worked out by hand, and the `.npy` entries hep-hist writes for the 158 arrays of
 the one-dimensional histograms are byte for byte those `numpy.save` wrote.
 
 ## Written by Rust, checked by Python (not run by cargo)
@@ -38,15 +45,24 @@ the one-dimensional histograms are byte for byte those `numpy.save` wrote.
     python tests/vectors/uhi_vectors.py check <dir>     # Python side
     cargo run --example uhi_vectors -- check <dir>
 
-The example writes the catalogue as `rust.json` (named), `rust.zip` and `rust_single.json` (one histogram), and
-rewrites `python.json` and `python.zip` as `copy.json` and `copy.zip`. The check validates all five files with uhi's
+The example writes the catalogue as `rust.json` (named), `rust.zip` and `rust_single.json` (one histogram),
+rewrites `python.json`, `python.zip`, `filled.json` and `filled.zip` as `copy.json`, `copy.zip`, `copy_filled.json`
+and `copy_filled.zip`, and writes two histograms of `Axis::integer` axes as `rust_integer.json` and
+`rust_integer.zip`. The check validates all five files with uhi's
 own validator (`uhi.schema.validate(uhi.schema.load(...))`) and each of the 95 JSON entries of `rust.zip` as written
 (`uhi.schema.validate_histogram`, paths in place of arrays); loads the 95 histograms of `rust.json` and of
 `rust.zip` with uhi's reference readers, into `boost_histogram.Histogram` and into `hist.Hist`, and compares their
 axes (types, flags, edges, categories, names and labels), metadata and every number (2,277 per file) with the
 catalogue, exactly; compares the 95 histograms of `copy.json` and of `copy.zip` with Python's originals, writer_info
-included; and writes boost-histogram's serialization of what it read back as `back.json` and `back.zip`, which the
-example's `check` compares with the catalogue (2,277 numbers each). Result on 2026-11-26: no difference anywhere.
+included, every value of the same JSON type (`0` is not `0.0`); compares the 37 histograms of `copy_filled.json`
+and of `copy_filled.zip` with Python's `filled.json` and `filled.zip` bit for bit and type for type (837 numbers
+each, the NumPy array elements and the scalars), and builds each into a `hist.Hist` equal to the one built from
+Python's file (axis types, traits, edges, transforms, names and labels, storage type, every bit of the view,
+metadata); checks that hist builds `rust_integer.*` with `hist.axis.Integer` axes; and writes boost-histogram's
+serialization of what it read back as `back.json` and `back.zip`, which the example's `check` compares with the
+catalogue (2,277 numbers each). Result on 2026-11-26: no difference anywhere. Built without serde_json's
+`float_roundtrip`, the check reports 43 differences (numbers of `copy_filled.json` 1 ulp off); writing an Integer
+axis's bounds as floats, it reports 34 (the bounds, and hist cannot build those histograms).
 A changed number and a changed flag in Rust's files were each reported, as a check of the check.
 
 ## ROOT: `root_histograms.root`
@@ -105,3 +121,16 @@ alphanumeric bits, and for profiles uproot's x sums with flow cells, its NaN for
 its `fBinSumw2` of a `mean` storage. All 31 objects of hephist.root agree with the catalogue cell by cell (1365
 numbers), their 194 statistics with `TH1::ResetStats`, and read back through `try_from` as the catalogue's
 histograms (938 numbers; the 25 means of empty profile cells read back as 0, as documented).
+
+## ROOT titles of histograms hist made: `compare_titles.py`
+
+    cargo run --features root --example uhi_to_root -- filled <dir>   # filled.root from python/filled.json
+    python tests/vectors/compare_titles.py <dir>                      # uproot writes uproot.root; titles compared
+
+Result on 2026-11-26 with uproot 5.7.8, hist 2.12.1, boost-histogram 1.8.1, NumPy 2.5.5 (Python 3.13.12, an
+environment with uproot): hep-hist writes 36 of the 37 histograms (it refuses the category axis without categories
+of `growth_str_unfilled`, for which uproot writes a ROOT axis of 0 bins), uproot 27; of the 26 both write, 55 titles
+(26 objects, 29 axes) compared, 49 equal. The 6 others are the documented difference: a histogram with a label is
+titled with it by hep-hist, with its name by uproot. Every axis title agrees, hist's unlabelled axes (`{"name":
+"pt", "label": ""}`) titled with their name. uproot refuses 10: int storages ("no TH1* subclasses correspond to
+TArrayL", Int64 and AtomicInt64), a 2D mean, and a mean axis without underflow (a broadcast error).
