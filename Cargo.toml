@@ -18,6 +18,8 @@ root = ["dep:hep-root"]
 
 [dependencies]
 thiserror = "2"
+# serde: the visitor through which serde_json builds the reader's compact tree (src/tree.rs).
+serde = "1"
 serde_json = "1"
 # Stored (uncompressed) entries only, as uhi writes them; zip 7.4 and later need Rust 1.88.
 zip = { version = "~7.3", default-features = false }

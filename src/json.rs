@@ -18,10 +18,7 @@
 //! # Ok::<(), hep_hist::Error>(())
 //! ```
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
-
-use serde_json::{Map, Value};
 
 use crate::array::{integer, Array, Numbers};
 use crate::axis::{Axis, AxisKind};
@@ -30,25 +27,32 @@ use crate::histogram::{cell_count, too_many, Histogram, MAX_AXES, MAX_CELLS};
 use crate::metadata::{Metadata, MetadataValue, WriterInfo};
 use crate::npy;
 use crate::storage::{ArrayRef, Storage, StorageType};
+use crate::tree::{self, Node};
+
+type Map = BTreeMap<String, Node>;
 
 /// Reads a file holding one histogram (the form with `uhi_schema` at the top). A file of named histograms is
 /// refused: read it with `from_str_named`.
+/// Sparse storages can make it allocate up to 2 GiB whatever the size of the file; the crate documentation
+/// ("What reading allocates") says what a file can make it allocate.
 pub fn from_str(text: &str) -> Result<Histogram> {
-    let value = parse(text)?;
+    let mut value = parse(text)?;
     if !is_single(&value) {
         return Err(invalid("", "this file holds named histograms (no uhi_schema at the top): read it with from_str_named"));
     }
-    histogram(&value, "", &mut NoArrays, &mut Budget::new())
+    histogram(&mut value, "", &mut NoArrays, &mut Budget::new())
 }
 
 /// Reads a file holding a dictionary of named histograms. A file holding one histogram is refused: read it with
 /// `from_str`.
+/// Sparse storages can make it allocate up to 2 GiB whatever the size of the file; the crate documentation
+/// ("What reading allocates") says what a file can make it allocate.
 pub fn from_str_named(text: &str) -> Result<BTreeMap<String, Histogram>> {
-    let value = parse(text)?;
+    let mut value = parse(text)?;
     if is_single(&value) {
         return Err(invalid("", "this file holds one histogram (uhi_schema at the top): read it with from_str"));
     }
-    let Value::Object(map) = &value else { return Err(invalid("", format!("an object expected, not {}", kind(&value)))) };
+    let Node::Map(map) = &mut value else { return Err(invalid("", format!("an object expected, not {}", value.kind()))) };
     let mut budget = Budget::new();
     let mut out = BTreeMap::new();
     for (name, v) in map {
@@ -105,8 +109,8 @@ pub(crate) fn prefixed(e: Error, prefix: &str) -> Error {
     }
 }
 
-fn is_single(value: &Value) -> bool {
-    value.as_object().is_some_and(|m| m.contains_key("uhi_schema"))
+fn is_single(value: &Node) -> bool {
+    matches!(value, Node::Map(m) if m.contains_key("uhi_schema"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -125,64 +129,20 @@ impl Arrays for NoArrays {
     }
 }
 
-/// The cells that sparse storages of one file may fill in, all together, beyond the numbers the file holds.
+/// The numbers that the sparse storages of one file may fill in, all arrays together (`MAX_CELLS`, 2 GiB).
 pub(crate) struct Budget {
-    sparse_cells: usize,
+    sparse_numbers: usize,
 }
 
 impl Budget {
     pub(crate) fn new() -> Self {
-        Budget { sparse_cells: MAX_CELLS }
+        Budget { sparse_numbers: MAX_CELLS }
     }
 }
 
-/// The key under which a non-finite number is passed through `serde_json`: `NaN` becomes `{"\u0000": "NaN"}`.
-const NON_FINITE: &str = "\u{0}";
-
-/// Parses JSON text that may hold Python's `NaN`, `Infinity` and `-Infinity`.
-pub(crate) fn parse(text: &str) -> Result<Value> {
-    Ok(serde_json::from_str(&rewrite_non_finite(text))?)
-}
-
-/// Replaces `NaN`, `Infinity` and `-Infinity` outside strings by an object `serde_json` can read (a column number
-/// in a later syntax error counts the replaced text).
-fn rewrite_non_finite(text: &str) -> Cow<'_, str> {
-    let bytes = text.as_bytes();
-    let mut out: Option<String> = None;
-    let (mut last, mut i, mut in_string) = (0, 0, false);
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_string {
-            match c {
-                b'\\' => i += 1,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            i += 1;
-            continue;
-        }
-        let token = ["NaN", "-Infinity", "Infinity"].into_iter().find(|t| bytes[i..].starts_with(t.as_bytes()));
-        match token {
-            Some(token) => {
-                let out = out.get_or_insert_with(|| String::with_capacity(text.len() + 64));
-                out.push_str(&text[last..i]);
-                out.push_str(&format!("{{\"\\u0000\":\"{token}\"}}"));
-                i += token.len();
-                last = i;
-            }
-            None => {
-                in_string = c == b'"';
-                i += 1;
-            }
-        }
-    }
-    match out {
-        Some(mut out) => {
-            out.push_str(&text[last..]);
-            Cow::Owned(out)
-        }
-        None => Cow::Borrowed(text),
-    }
+/// Parses JSON text that may hold Python's `NaN`, `Infinity` and `-Infinity` (see `tree`).
+pub(crate) fn parse(text: &str) -> Result<Node> {
+    Ok(tree::parse(text)?)
 }
 
 #[derive(Clone, Copy)]
@@ -191,47 +151,42 @@ enum Num {
     Float(f64),
 }
 
-fn number(v: &Value) -> Option<Num> {
+fn number(v: &Node) -> Option<Num> {
     match v {
-        Value::Number(n) => n.as_i64().map(Num::Int).or_else(|| n.as_f64().map(Num::Float)),
-        Value::Object(m) if m.len() == 1 => match m.get(NON_FINITE)?.as_str()? {
-            "NaN" => Some(Num::Float(f64::NAN)),
-            "Infinity" => Some(Num::Float(f64::INFINITY)),
-            "-Infinity" => Some(Num::Float(f64::NEG_INFINITY)),
-            _ => None,
-        },
+        Node::Int(i) => Some(Num::Int(*i)),
+        Node::Float(x) => Some(Num::Float(*x)),
         _ => None,
     }
 }
 
 /// An integer as JSON Schema (draft 7) counts one: any number without a fraction, so `2.0` too.
-fn integral(v: &Value) -> Option<i64> {
+fn integral(v: &Node) -> Option<i64> {
     match number(v)? {
         Num::Int(i) => Some(i),
         Num::Float(x) => integer(x),
     }
 }
 
-fn kind(v: &Value) -> &'static str {
-    if number(v).is_some() {
-        return "a number";
-    }
+fn kind(v: &Node) -> &'static str {
+    v.kind()
+}
+
+fn object<'v>(v: &'v Node, at: &str) -> Result<&'v Map> {
     match v {
-        Value::Null => "null",
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "a list",
-        Value::Object(_) => "an object",
+        Node::Map(m) => Ok(m),
+        _ => Err(invalid(at, format!("an object expected, not {}", kind(v)))),
     }
 }
 
-fn object<'v>(v: &'v Value, at: &str) -> Result<&'v Map<String, Value>> {
-    v.as_object().ok_or_else(|| invalid(at, format!("an object expected, not {}", kind(v))))
+fn object_mut<'v>(v: &'v mut Node, at: &str) -> Result<&'v mut Map> {
+    match v {
+        Node::Map(m) => Ok(m),
+        _ => Err(invalid(at, format!("an object expected, not {}", kind(v)))),
+    }
 }
 
 /// `additionalProperties: false`, and the required keys.
-fn check_keys(map: &Map<String, Value>, at: &str, what: &str, allowed: &[&str], required: &[&str]) -> Result<()> {
+fn check_keys(map: &Map, at: &str, what: &str, allowed: &[&str], required: &[&str]) -> Result<()> {
     if let Some(k) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(invalid(at, format!("unknown key {k:?} in {what} (its keys are {})", allowed.join(", "))));
     }
@@ -241,12 +196,14 @@ fn check_keys(map: &Map<String, Value>, at: &str, what: &str, allowed: &[&str], 
     Ok(())
 }
 
-fn get_bool(map: &Map<String, Value>, key: &str, at: &str) -> Result<bool> {
-    let v = &map[key];
-    v.as_bool().ok_or_else(|| invalid(join(at, key), format!("a boolean expected, not {}", kind(v))))
+fn get_bool(map: &Map, key: &str, at: &str) -> Result<bool> {
+    match &map[key] {
+        Node::Bool(b) => Ok(*b),
+        v => Err(invalid(join(at, key), format!("a boolean expected, not {}", kind(v)))),
+    }
 }
 
-fn get_f64(map: &Map<String, Value>, key: &str, at: &str) -> Result<f64> {
+fn get_f64(map: &Map, key: &str, at: &str) -> Result<f64> {
     let v = &map[key];
     match number(v) {
         Some(Num::Int(i)) => Ok(i as f64),
@@ -255,12 +212,12 @@ fn get_f64(map: &Map<String, Value>, key: &str, at: &str) -> Result<f64> {
     }
 }
 
-fn metadata(v: &Value, at: &str) -> Result<Metadata> {
+fn metadata(v: &Node, at: &str) -> Result<Metadata> {
     let mut out = Metadata::new();
     for (key, v) in object(v, at)? {
         let value = match (v, number(v)) {
-            (Value::String(s), _) => MetadataValue::String(s.clone()),
-            (Value::Bool(b), _) => MetadataValue::Bool(*b),
+            (Node::Str(s), _) => MetadataValue::String(s.clone()),
+            (Node::Bool(b), _) => MetadataValue::Bool(*b),
             (_, Some(Num::Int(i))) => MetadataValue::Integer(i),
             (_, Some(Num::Float(x))) => MetadataValue::Float(x),
             _ => return Err(invalid(join(at, key), format!("a metadata value is a string, a number or a boolean, not {}", kind(v)))),
@@ -270,7 +227,7 @@ fn metadata(v: &Value, at: &str) -> Result<Metadata> {
     Ok(out)
 }
 
-fn writer_info(v: &Value, at: &str) -> Result<WriterInfo> {
+fn writer_info(v: &Node, at: &str) -> Result<WriterInfo> {
     let mut out = WriterInfo::new();
     for (library, v) in object(v, at)? {
         out.insert(library.clone(), metadata(v, &join(at, library))?);
@@ -281,8 +238,8 @@ fn writer_info(v: &Value, at: &str) -> Result<WriterInfo> {
 const HISTOGRAM_KEYS: &[&str] = &["uhi_schema", "writer_info", "metadata", "axes", "storage"];
 
 /// One histogram; `at` names it in errors.
-pub(crate) fn histogram(v: &Value, at: &str, arrays: &mut dyn Arrays, budget: &mut Budget) -> Result<Histogram> {
-    let map = object(v, at)?;
+pub(crate) fn histogram(v: &mut Node, at: &str, arrays: &mut dyn Arrays, budget: &mut Budget) -> Result<Histogram> {
+    let map = object_mut(v, at)?;
     check_keys(map, at, "a histogram", HISTOGRAM_KEYS, &["uhi_schema", "axes", "storage"])?;
     let schema = &map["uhi_schema"];
     match integral(schema) {
@@ -300,11 +257,21 @@ pub(crate) fn histogram(v: &Value, at: &str, arrays: &mut dyn Arrays, budget: &m
         h.writer_info = writer_info(v, &join(at, "writer_info"))?;
     }
     let axes_at = join(at, "axes");
-    let axes = map["axes"].as_array().ok_or_else(|| invalid(&axes_at, format!("a list of axes expected, not {}", kind(&map["axes"]))))?;
-    if axes.len() > MAX_AXES {
-        return Err(invalid(&axes_at, format!("{} axes (at most {MAX_AXES})", axes.len())));
+    let n = map["axes"].list_len().ok_or_else(|| invalid(&axes_at, format!("a list of axes expected, not {}", kind(&map["axes"]))))?;
+    if n > MAX_AXES {
+        return Err(invalid(&axes_at, format!("{n} axes (at most {MAX_AXES})")));
     }
-    for (i, a) in axes.iter().enumerate() {
+    if let Node::Array(a) = &map["axes"] {
+        if n > 0 {
+            let what = if a.shape.len() > 1 { "a list" } else { "a number" };
+            return Err(invalid(format!("{axes_at}[0]"), format!("an object expected, not {what}")));
+        }
+    }
+    let mut axes_list = match map.get_mut("axes") {
+        Some(Node::List(list)) => std::mem::take(list),
+        _ => vec![],
+    };
+    for (i, a) in axes_list.iter_mut().enumerate() {
         let axis_at = format!("{axes_at}[{i}]");
         let axis = axis(a, &axis_at, arrays)?;
         axis.validate(&axis_at)?;
@@ -313,13 +280,14 @@ pub(crate) fn histogram(v: &Value, at: &str, arrays: &mut dyn Arrays, budget: &m
     if cell_count(&h.axes, true).is_none() {
         return Err(too_many(&axes_at, &h.axes));
     }
-    h.storage = storage(&map["storage"], &join(at, "storage"), &h.axes, arrays, budget)?;
+    let storage_node = map.get_mut("storage").expect("checked: a histogram has a storage");
+    h.storage = storage(storage_node, &join(at, "storage"), &h.axes, arrays, budget)?;
     h.validate().map_err(|e| prefixed(e, at))?;
     Ok(h)
 }
 
-fn axis(v: &Value, at: &str, arrays: &mut dyn Arrays) -> Result<Axis> {
-    let map = object(v, at)?;
+fn axis(v: &mut Node, at: &str, arrays: &mut dyn Arrays) -> Result<Axis> {
+    let map = object_mut(v, at)?;
     let Some(t) = map.get("type") else { return Err(invalid(at, "an axis needs the key \"type\"")) };
     let t = t.as_str().ok_or_else(|| invalid(join(at, "type"), format!("a string expected, not {}", kind(t))))?;
     let common = ["type", "metadata", "writer_info"];
@@ -346,7 +314,7 @@ fn axis(v: &Value, at: &str, arrays: &mut dyn Arrays) -> Result<Axis> {
             let own = ["edges", "underflow", "overflow", "circular"];
             check_keys(map, at, &what, &keys(&own), &own)?;
             let edges_at = join(at, "edges");
-            let edges = array(&map["edges"], &edges_at, arrays)?;
+            let edges = array(map.get_mut("edges").expect("checked"), &edges_at, arrays)?;
             if edges.shape.len() != 1 {
                 return Err(invalid(&edges_at, format!("a list of edges expected, not an array of shape {:?}", edges.shape)));
             }
@@ -361,20 +329,38 @@ fn axis(v: &Value, at: &str, arrays: &mut dyn Arrays) -> Result<Axis> {
             let own = ["categories", "flow"];
             check_keys(map, at, &what, &keys(&own), &own)?;
             let cat_at = join(at, "categories");
-            let list = map["categories"].as_array().ok_or_else(|| invalid(&cat_at, format!("a list expected, not {}", self::kind(&map["categories"]))))?;
             let flow = get_bool(map, "flow", at)?;
-            let bad = |k: usize, v: &Value, what: &str| invalid(format!("{cat_at}[{k}]"), format!("{what} expected, not {}", self::kind(v)));
-            if t == "category_str" {
-                let categories =
-                    list.iter().enumerate().map(|(k, v)| v.as_str().map(String::from).ok_or_else(|| bad(k, v, "a string"))).collect::<Result<_>>()?;
-                AxisKind::CategoryStr { categories, flow }
-            } else {
-                let categories = list
-                    .iter()
-                    .enumerate()
-                    .map(|(k, v)| integral(v).ok_or_else(|| bad(k, v, "an integer")))
-                    .collect::<Result<_>>()?;
-                AxisKind::CategoryInt { categories, flow }
+            let bad = |k: usize, v: &Node, what: &str| invalid(format!("{cat_at}[{k}]"), format!("{what} expected, not {}", self::kind(v)));
+            let list = &map["categories"];
+            // The first element of a non-empty array, for an error message: a number, or a list.
+            let first = |a: &Array| if a.shape.len() > 1 { Node::List(vec![]) } else { Node::Int(0) };
+            match (t, list) {
+                ("category_str", Node::Array(a)) if a.shape == [0] => AxisKind::CategoryStr { categories: vec![], flow },
+                ("category_str", Node::Array(a)) => return Err(bad(0, &first(a), "a string")),
+                ("category_str", Node::List(list)) => {
+                    let categories = list
+                        .iter()
+                        .enumerate()
+                        .map(|(k, v)| match v {
+                            Node::Str(s) => Ok(s.clone()),
+                            v => Err(bad(k, v, "a string")),
+                        })
+                        .collect::<Result<_>>()?;
+                    AxisKind::CategoryStr { categories, flow }
+                }
+                (_, Node::Array(a)) if a.shape.len() > 1 => return Err(bad(0, &first(a), "an integer")),
+                (_, Node::Array(a)) => match &a.numbers {
+                    Numbers::Int(v) => AxisKind::CategoryInt { categories: v.clone(), flow },
+                    Numbers::Float(v) => {
+                        let categories = v.iter().enumerate().map(|(k, &x)| integer(x).ok_or_else(|| bad(k, &Node::Float(x), "an integer"))).collect::<Result<_>>()?;
+                        AxisKind::CategoryInt { categories, flow }
+                    }
+                },
+                (_, Node::List(list)) => {
+                    let categories = list.iter().enumerate().map(|(k, v)| integral(v).ok_or_else(|| bad(k, v, "an integer"))).collect::<Result<_>>()?;
+                    AxisKind::CategoryInt { categories, flow }
+                }
+                (_, other) => return Err(invalid(&cat_at, format!("a list expected, not {}", self::kind(other)))),
             }
         }
         "boolean" => {
@@ -398,8 +384,8 @@ fn axis(v: &Value, at: &str, arrays: &mut dyn Arrays) -> Result<Axis> {
     Ok(axis)
 }
 
-fn storage(v: &Value, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budget: &mut Budget) -> Result<Storage> {
-    let map = object(v, at)?;
+fn storage(v: &mut Node, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budget: &mut Budget) -> Result<Storage> {
+    let map = object_mut(v, at)?;
     let Some(t) = map.get("type") else { return Err(invalid(at, "a storage needs the key \"type\"")) };
     let name = t.as_str().ok_or_else(|| invalid(join(at, "type"), format!("a string expected, not {}", kind(t))))?;
     let storage_type = StorageType::from_name(name).ok_or_else(|| {
@@ -429,7 +415,7 @@ fn storage(v: &Value, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budget: 
     if !sparse {
         for key in keys {
             let key_at = join(at, key);
-            let a = array(&map[*key], &key_at, arrays)?;
+            let a = array(map.get_mut(*key).expect("checked"), &key_at, arrays)?;
             let fits = if axes.is_empty() { a.shape.is_empty() || a.shape == [1] } else { a.shape == shape };
             if !fits {
                 return Err(invalid(
@@ -444,7 +430,7 @@ fn storage(v: &Value, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budget: 
             return Err(invalid(join(at, "index"), "a histogram without axes is always dense (no index)"));
         }
         let index_at = join(at, "index");
-        let index = array(&map["index"], &index_at, arrays)?;
+        let index = array(map.get_mut("index").expect("checked"), &index_at, arrays)?;
         if index.shape.len() != 2 || index.shape[0] != axes.len() {
             return Err(invalid(&index_at, format!("an index of shape {:?}, not (axes = {}, filled cells)", index.shape, axes.len())));
         }
@@ -466,13 +452,18 @@ fn storage(v: &Value, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budget: 
             }
             positions.push(position);
         }
-        if cells > budget.sparse_cells {
-            return Err(invalid(at, format!("the sparse storages of this file fill in more than {MAX_CELLS} cells")));
+        // `cells` is at most MAX_CELLS and `keys` at most 4 long.
+        let numbers = cells * keys.len();
+        if numbers > budget.sparse_numbers {
+            return Err(invalid(
+                at,
+                format!("the sparse storages of this file fill in more than {MAX_CELLS} numbers ({cells} cells x {} arrays here)", keys.len()),
+            ));
         }
-        budget.sparse_cells -= cells;
+        budget.sparse_numbers -= numbers;
         for key in keys {
             let key_at = join(at, key);
-            let a = array(&map[*key], &key_at, arrays)?;
+            let a = array(map.get_mut(*key).expect("checked"), &key_at, arrays)?;
             if a.shape != [filled] {
                 return Err(invalid(&key_at, format!("an array of shape {:?} for the {filled} filled cells of the index", a.shape)));
             }
@@ -514,58 +505,62 @@ fn storage(v: &Value, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budget: 
     })
 }
 
-/// A data array: nested lists, a single number (a histogram without axes), or the path of a zip entry.
-fn array(v: &Value, at: &str, arrays: &mut dyn Arrays) -> Result<Array> {
-    if let Some(n) = number(v) {
-        let numbers = match n {
-            Num::Int(i) => Numbers::Int(vec![i]),
-            Num::Float(x) => Numbers::Float(vec![x]),
-        };
-        return Ok(Array { shape: vec![], numbers });
-    }
+/// A data array: nested lists, a single number (a histogram without axes), or the path of a zip entry. The
+/// numbers are moved out of the tree.
+fn array(v: &mut Node, at: &str, arrays: &mut dyn Arrays) -> Result<Array> {
     match v {
-        Value::String(path) => arrays.load(path, at),
-        Value::Array(_) => nested(v, at),
+        Node::Int(i) => Ok(Array { shape: vec![], numbers: Numbers::Int(vec![*i]) }),
+        Node::Float(x) => Ok(Array { shape: vec![], numbers: Numbers::Float(vec![*x]) }),
+        Node::Str(path) => arrays.load(path, at),
+        Node::Array(a) => Ok(Array { shape: std::mem::take(&mut a.shape), numbers: std::mem::replace(&mut a.numbers, Numbers::Int(vec![])) }),
+        Node::List(_) => Err(not_rectangular(v, at)),
         other => Err(invalid(at, format!("an array of numbers expected (nested lists, a number, or a path in a zip file), not {}", kind(other)))),
     }
 }
 
-/// Nested lists of numbers, rectangular: the shape is read down the first elements.
-fn nested(v: &Value, at: &str) -> Result<Array> {
+/// Why nested lists that hold something other than numbers, or are not rectangular, are not an array: the shape
+/// their first elements give, and the first element that does not fit it.
+fn not_rectangular(v: &Node, at: &str) -> Error {
     let mut shape = vec![];
     let mut first = v;
-    while let Value::Array(list) = first {
+    while let Node::List(list) = first {
         shape.push(list.len());
         match list.first() {
             Some(x) => first = x,
             None => break,
         }
     }
-    let mut out = Vec::new();
-    walk(v, &shape, 0, &mut out, at)?;
-    let numbers = if out.iter().all(|n| matches!(n, Num::Int(_))) {
-        Numbers::Int(out.into_iter().map(|n| if let Num::Int(i) = n { i } else { 0 }).collect())
-    } else {
-        Numbers::Float(out.into_iter().map(|n| match n {
-            Num::Int(i) => i as f64,
-            Num::Float(x) => x,
-        }).collect())
-    };
-    Ok(Array { shape, numbers })
+    if let Node::Array(a) = first {
+        shape.extend(&a.shape);
+    }
+    let reason = misfit(v, &shape, 0).unwrap_or_else(|| "a list that is not rectangular".into());
+    invalid(at, reason)
 }
 
-fn walk(v: &Value, shape: &[usize], depth: usize, out: &mut Vec<Num>, at: &str) -> Result<()> {
+/// The first element of `v`, at `depth`, that does not fit `shape`.
+fn misfit(v: &Node, shape: &[usize], depth: usize) -> Option<String> {
+    let rectangular = |depth: usize, what: String| {
+        Some(format!("the nested lists are not rectangular: their first elements give the shape {shape:?}, but one at depth {depth} is {what}"))
+    };
     if depth == shape.len() {
-        let n = number(v).ok_or_else(|| invalid(at, format!("{} in a list of numbers of shape {shape:?}", kind(v))))?;
-        out.push(n);
-        return Ok(());
+        return match v {
+            Node::Int(_) | Node::Float(_) => None,
+            other => Some(format!("{} in a list of numbers of shape {shape:?}", kind(other))),
+        };
     }
     match v {
-        Value::Array(list) if list.len() == shape[depth] => list.iter().try_for_each(|x| walk(x, shape, depth + 1, out, at)),
-        _ => Err(invalid(at, format!("the nested lists are not rectangular: their first elements give the shape {shape:?}, but one at depth {depth} is {}", match v {
-            Value::Array(list) => format!("a list of {}", list.len()),
-            other => kind(other).to_string(),
-        }))),
+        Node::List(list) if list.len() == shape[depth] => list.iter().find_map(|x| misfit(x, shape, depth + 1)),
+        Node::List(list) => rectangular(depth, format!("a list of {}", list.len())),
+        Node::Array(a) => {
+            let rest = &shape[depth..];
+            match a.shape.iter().zip(rest).position(|(s, r)| s != r) {
+                Some(k) => rectangular(depth + k, format!("a list of {}", a.shape[k])),
+                None if a.shape.len() < rest.len() => rectangular(depth + a.shape.len(), "a number".into()),
+                None if a.shape.len() > rest.len() => Some(format!("a list in a list of numbers of shape {shape:?}")),
+                None => None,
+            }
+        }
+        other => rectangular(depth, kind(other).into()),
     }
 }
 

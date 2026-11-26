@@ -188,3 +188,34 @@ fn writing_checks_the_histogram_first() {
     h.axes[0] = Axis::variable([1.0, 0.0]);
     assert_eq!(json::to_string(&h).unwrap_err().to_string(), "axes[0].edges: the edges must increase, but edge 0 is 1 and edge 1 is 0");
 }
+
+#[test]
+fn non_finite_words_and_empty_objects_are_told_apart() {
+    // Empty objects of the file (with and without spaces) stay objects; the words are numbers; strings are untouched.
+    let text = r#"{"uhi_schema": 1, "metadata": {"a": "x\"NaN{}", "b": "Infinity", "c": "\\"}, "writer_info": { },
+        "axes": [{"type": "boolean", "metadata": {}}], "storage": {"type": "double", "values": [NaN, -Infinity]}}"#;
+    let h = json::from_str(text).unwrap();
+    assert_eq!((&h.metadata["a"], &h.metadata["b"], &h.metadata["c"]), (&"x\"NaN{}".into(), &"Infinity".into(), &"\\".into()));
+    assert!(h.writer_info.is_empty() && h.axes[0].metadata.is_empty());
+    let Storage::Double { values } = &h.storage else { panic!() };
+    assert!(values[0].is_nan() && values[1] == f64::NEG_INFINITY);
+    let h = json::from_str(&text.replace("[NaN, -Infinity]", "[Infinity, 2]")).unwrap();
+    assert_eq!(h.storage, Storage::Double { values: vec![f64::INFINITY, 2.0] });
+    // An empty object where a number belongs is an object, not NaN.
+    let e = json::from_str(&text.replace("[NaN, -Infinity]", "[{}, NaN]")).unwrap_err().to_string();
+    assert_eq!(e, "storage.values: an object in a list of numbers of shape [2]");
+    let e = json::from_str(&text.replace("[NaN, -Infinity]", "[NaN, { }]")).unwrap_err().to_string();
+    assert_eq!(e, "storage.values: an object in a list of numbers of shape [2]");
+    // The replacement keeps the length of the text, so a syntax error's column is the column in the file.
+    let e = json::from_str("[NaN, Infinity -Infinity]").unwrap_err().to_string();
+    assert_eq!(e, "JSON syntax: expected `,` or `]` at line 1 column 16");
+}
+
+#[test]
+fn sparse_storages_fill_in_at_most_max_cells_numbers_per_file() {
+    // 2^28 cells x 4 arrays: refused before anything is filled in.
+    let text = r#"{"uhi_schema": 1, "axes": [{"type": "regular", "lower": 0, "upper": 1, "bins": 268435454, "underflow": true,
+        "overflow": true, "circular": false}], "storage": {"type": "weighted_mean", "index": [[0]], "sum_of_weights": [1],
+        "sum_of_weights_squared": [1], "values": [1], "variances": [1]}}"#;
+    assert_eq!(error(text), "storage: the sparse storages of this file fill in more than 268435456 numbers (268435456 cells x 4 arrays here)");
+}

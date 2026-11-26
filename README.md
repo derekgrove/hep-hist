@@ -69,8 +69,35 @@ shapes match the axes. Each failure is an error that names where it is
 (`axes[1].edges`, `["h1"].storage.values`, `run1/h.json:storage.variances (run1/h_storage_variances.npy)`) and
 why. Sparse storages are read and filled in as dense ones (as `uhi.io.from_sparse` does), empty
 (metadata-only) storages stay empty, and the single value of a histogram without axes may be a number or a list of
-one. A histogram has at most 64 axes and 2^28 cells (2 GiB for one array), so a small file cannot ask for a large
-allocation, and each `.npy` entry of an archive is read once at most. Malformed input is an error, never a panic.
+one. Each `.npy` entry of an archive is read once at most. Malformed input is an error, never a panic.
+
+### What reading allocates
+
+A file can make the reader allocate the following, and nothing else of a size the file chooses:
+
+- Dense storages, edges and categories: the numbers and strings the file holds, 8 bytes a number. A number takes
+  at least 2 bytes of JSON text (a digit and a separator), so these arrays take at most 4 bytes per byte of text;
+  in a `.npy` entry a number takes at least 1 byte, so at most 8 bytes per byte of the entry, and 16 while a
+  Fortran-ordered array is copied into C order.
+- Sparse storages: the dense arrays filled in from them, cells x arrays of the storage (1 to 4) x 8 bytes, whatever
+  the size of the file. The sparse storages of one file together fill in at most `MAX_CELLS` numbers, 2 GiB: a
+  file of a few hundred bytes can make the reader allocate that much. Each filled cell the file lists also takes
+  its index and a position (about 24 bytes).
+- Empty storages: nothing; the storage keeps its type only (`Histogram::values` makes zeros when asked).
+- While a JSON text is parsed, before anything in it is checked, a tree of it: each rectangular nested list of
+  numbers is one array of 8 bytes a number, and any other value (an object, a string, a list that is not
+  rectangular and each element of it) a node of 32 bytes and its contents. For the files uhi and hep-hist write
+  this is the 4 bytes per byte of text above (up to twice that while a list grows); the worst text found, lists
+  of empty lists and numbers mixed, which no valid file holds, takes 36 bytes per byte of text. The tree is freed
+  when the histogram is built.
+- The text itself: `json::from_str` reads the caller's text without copying it (`NaN`, `Infinity` and
+  `-Infinity` are replaced while it is read); `zip::read` reads one entry at a time, whole, and refuses an entry
+  longer than the archive. The zip crate keeps an index of the archive's entries.
+
+A histogram has at most `MAX_AXES` (64) axes and `MAX_CELLS` (2^28) cells, flow bins included; a dense storage
+of that many cells is read only from a file that holds all its numbers. Measured: a 16 MB JSON file of one
+`weighted_mean` histogram of 1,000,000 cells is read with a peak of 52 MB, whether its variances are numbers or
+`NaN`.
 
 Not implemented: the HDF5 form and the ROOT (RNTuple) form of the specification, which are out of scope; writing
 sparse storages (they are written dense); reading compressed zip entries.

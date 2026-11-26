@@ -6,7 +6,9 @@ use crate::metadata::{check_metadata, check_writer_info, Metadata, MetadataValue
 use crate::storage::{Storage, StorageType};
 
 /// The most cells (flow bins included) a histogram may have: 2^28, so 2 GiB for one `f64` array. A file whose
-/// axes describe more is refused before anything is allocated for it.
+/// axes describe more is refused before its storage is read. It is also the most numbers the sparse storages of
+/// one file may fill in, all together: a small file can make the reader allocate 2 GiB that way (see the crate
+/// documentation, "What reading allocates").
 pub const MAX_CELLS: usize = 1 << 28;
 
 /// The most axes a histogram may have: 64, NumPy 2's limit on the dimensions of an array.

@@ -63,8 +63,10 @@ pub fn write_file<'a, N: AsRef<str>>(path: impl AsRef<Path>, histograms: impl In
 
 /// Reads every histogram of a zip archive: each entry whose name ends in `.json`, by the name before `.json`, as
 /// `uhi validate` and `uhi add` find them. An array may be inline in the JSON or the path of a `.npy` entry; each
-/// `.npy` entry is read once at most (a second reference to the same one is refused), so that what is read
-/// never exceeds the archive.
+/// `.npy` entry is read once at most (a second reference to the same one is refused), so that the entries read
+/// add up to no more than the archive.
+/// Sparse storages can make it allocate up to 2 GiB whatever the size of the file; the crate documentation
+/// ("What reading allocates") says what a file can make it allocate.
 pub fn read<R: Read + Seek>(reader: R) -> Result<BTreeMap<String, Histogram>> {
     let mut archive = Archive::new(reader)?;
     let names: Vec<String> = archive.zip.file_names().filter(|n| n.ends_with(".json")).map(String::from).collect();
@@ -73,17 +75,17 @@ pub fn read<R: Read + Seek>(reader: R) -> Result<BTreeMap<String, Histogram>> {
     for entry in names {
         let text = archive.entry(&entry, &entry)?;
         let text = String::from_utf8(text).map_err(|_| invalid(&entry, "the JSON entry is not UTF-8 text"))?;
-        let value = json::parse(&text).map_err(|e| match e {
+        let mut value = json::parse(&text).map_err(|e| match e {
             Error::Json(e) => invalid(&entry, format!("JSON syntax: {e}")),
             other => other,
         })?;
-        let h = json::histogram(&value, &format!("{entry}:"), &mut archive, &mut budget)?;
+        let h = json::histogram(&mut value, &format!("{entry}:"), &mut archive, &mut budget)?;
         out.insert(entry[..entry.len() - 5].to_string(), h);
     }
     Ok(out)
 }
 
-/// Reads every histogram of the zip file at `path`.
+/// Reads every histogram of the zip file at `path`. As `read`, sparse storages can make it allocate up to 2 GiB.
 pub fn read_file(path: impl AsRef<Path>) -> Result<BTreeMap<String, Histogram>> {
     read(std::io::BufReader::new(std::fs::File::open(path)?))
 }
@@ -126,7 +128,8 @@ impl<R: Read + Seek> Archive<R> {
         if size > self.length {
             return Err(invalid(at, format!("the zip entry {name:?} claims {size} bytes in an archive of {}", self.length)));
         }
-        let mut bytes = Vec::new();
+        // Stored, the entry is `size` bytes, and `size` is at most the archive's length.
+        let mut bytes = Vec::with_capacity(size as usize);
         (&mut file).take(size).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != size {
             return Err(invalid(at, format!("the zip entry {name:?} holds {} of its {size} bytes", bytes.len())));
