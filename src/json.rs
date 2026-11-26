@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use crate::array::{integer, Array, Numbers};
 use crate::axis::{Axis, AxisKind};
 use crate::error::{invalid, join, Error, Result};
-use crate::histogram::{cell_count, too_many, Histogram, MAX_CELLS};
+use crate::histogram::{cell_count, too_many, Histogram, MAX_AXES, MAX_CELLS};
 use crate::metadata::{Metadata, MetadataValue, WriterInfo};
 use crate::npy;
 use crate::storage::{ArrayRef, Storage, StorageType};
@@ -293,6 +293,9 @@ pub(crate) fn histogram(v: &Value, at: &str, arrays: &mut dyn Arrays, budget: &m
     }
     let axes_at = join(at, "axes");
     let axes = map["axes"].as_array().ok_or_else(|| invalid(&axes_at, format!("a list of axes expected, not {}", kind(&map["axes"]))))?;
+    if axes.len() > MAX_AXES {
+        return Err(invalid(&axes_at, format!("{} axes (at most {MAX_AXES})", axes.len())));
+    }
     for (i, a) in axes.iter().enumerate() {
         let axis_at = format!("{axes_at}[{i}]");
         let axis = axis(a, &axis_at, arrays)?;
@@ -401,7 +404,8 @@ fn storage(v: &Value, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budget: 
     })?;
     let keys = storage_type.keys();
     let allowed: Vec<&str> = ["type", "index"].iter().chain(keys).copied().collect();
-    check_keys(map, at, &format!("a {name} storage"), &allowed, &[])?;
+    let article = if name == "int" { "an" } else { "a" };
+    check_keys(map, at, &format!("{article} {name} storage"), &allowed, &[])?;
     if map.len() == 1 {
         return Ok(Storage::Empty(storage_type));
     }

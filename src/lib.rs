@@ -23,6 +23,6 @@ pub mod zip;
 
 pub use axis::{Axis, AxisKind};
 pub use error::{Error, Result};
-pub use histogram::{Histogram, MAX_CELLS, WRITER};
+pub use histogram::{Histogram, MAX_AXES, MAX_CELLS, WRITER};
 pub use metadata::{Metadata, MetadataValue, WriterInfo};
 pub use storage::{ArrayRef, Storage, StorageType};

@@ -105,9 +105,10 @@ impl Axis {
     }
 
     /// The `bins + 1` edges of a regular or variable axis (`None` for the others). A regular axis's edge `i` is
-    /// `(1 - z) * lower + z * upper` with `z = i / bins`, as boost-histogram computes it.
+    /// `(1 - z) * lower + z * upper` with `z = i / bins`, as boost-histogram computes it (`[lower]` without bins).
     pub fn edges(&self) -> Option<Vec<f64>> {
         match &self.kind {
+            AxisKind::Regular { bins: 0, lower, .. } => Some(vec![*lower]),
             AxisKind::Regular { bins, lower, upper, .. } => Some(
                 (0..=*bins)
                     .map(|i| {

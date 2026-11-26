@@ -7,7 +7,7 @@ pub enum Error {
     /// Input that does not follow the UHI schema, or a histogram whose parts do not fit together: `at` is where
     /// (`axes[1].edges`, `storage.values`, preceded by the histogram's name or zip entry when there is one) and
     /// `reason` why.
-    #[error("{at}: {reason}")]
+    #[error("{}{reason}", if at.is_empty() { String::new() } else { format!("{at}: ") })]
     Invalid { at: String, reason: String },
     /// Something valid that this crate does not read, write or convert, named.
     #[error("unsupported: {0}")]

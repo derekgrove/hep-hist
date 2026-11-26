@@ -24,13 +24,17 @@ enum Kind {
 /// Reads one `.npy` file; `at` names it in errors.
 pub(crate) fn read(bytes: &[u8], at: &str) -> Result<Array> {
     let bad = |reason: String| invalid(at, reason);
-    if bytes.len() < 10 || &bytes[..6] != MAGIC {
+    if !bytes.starts_with(MAGIC) {
         return Err(bad("not a .npy array (no \\x93NUMPY magic string)".into()));
+    }
+    if bytes.len() < 10 {
+        return Err(bad(format!("a .npy file of {} bytes, cut short in its header", bytes.len())));
     }
     let (major, minor) = (bytes[6], bytes[7]);
     let (header_start, header_len) = match major {
         1 => (10, u16::from_le_bytes([bytes[8], bytes[9]]) as usize),
-        2 | 3 if bytes.len() >= 12 => (12, u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize),
+        2 | 3 if bytes.len() < 12 => return Err(bad(format!("a .npy file of {} bytes, cut short in its header", bytes.len()))),
+        2 | 3 => (12, u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize),
         _ => return Err(Error::Unsupported(format!("{at}: .npy version {major}.{minor}"))),
     };
     if header_len > MAX_HEADER {

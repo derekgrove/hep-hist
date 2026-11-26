@@ -9,6 +9,9 @@ use crate::storage::{Storage, StorageType};
 /// axes describe more is refused before anything is allocated for it.
 pub const MAX_CELLS: usize = 1 << 28;
 
+/// The most axes a histogram may have: 64, NumPy 2's limit on the dimensions of an array.
+pub const MAX_AXES: usize = 64;
+
 /// The name under which this crate records itself in `writer_info`.
 pub const WRITER: &str = "hep-hist";
 
@@ -49,9 +52,12 @@ impl Histogram {
         self
     }
 
-    /// Checks every axis (`Axis::validate`), the number of cells (at most `MAX_CELLS`), that each storage array
-    /// holds one number per cell, and that no metadata key is empty.
+    /// Checks every axis (`Axis::validate`), the number of axes (at most `MAX_AXES`) and of cells (at most
+    /// `MAX_CELLS`), that each storage array holds one number per cell, and that no metadata key is empty.
     pub fn validate(&self) -> Result<()> {
+        if self.axes.len() > MAX_AXES {
+            return Err(invalid("axes", format!("{} axes (at most {MAX_AXES})", self.axes.len())));
+        }
         for (i, axis) in self.axes.iter().enumerate() {
             axis.validate(&format!("axes[{i}]"))?;
         }
@@ -74,9 +80,10 @@ impl Histogram {
         self.axes.iter().map(|a| if flow { a.extent() } else { a.bins() }).collect()
     }
 
-    /// The number of cells, with or without the flow bins (1 for a histogram without axes).
+    /// The number of cells, with or without the flow bins (1 for a histogram without axes; `usize::MAX` if the
+    /// product overflows, which `validate` refuses).
     pub fn cells(&self, flow: bool) -> usize {
-        self.shape(flow).iter().product()
+        self.shape(flow).iter().try_fold(1usize, |n, &d| n.checked_mul(d)).unwrap_or(usize::MAX)
     }
 
     /// The position in the storage arrays of the cell at `index` (one index per axis). With `flow`, 0 is an
@@ -86,14 +93,14 @@ impl Histogram {
         if index.len() != self.axes.len() {
             return None;
         }
-        let mut position = 0;
+        let mut position = 0usize;
         for (axis, &i) in self.axes.iter().zip(index) {
             let i = if flow {
                 (i < axis.extent()).then_some(i)?
             } else {
                 (i < axis.bins()).then_some(i + axis.underflow() as usize)?
             };
-            position = position * axis.extent() + i;
+            position = position.checked_mul(axis.extent())?.checked_add(i)?;
         }
         Some(position)
     }
