@@ -1,0 +1,27 @@
+[package]
+name = "hep-hist"
+version = "0.1.0"
+description = "UHI histograms in Rust: read and write the Scikit-HEP Unified Histogram Interface serialization (JSON and zip), for hist and boost-histogram, with conversions from and to hep-root's ROOT histograms"
+keywords = ["histogram", "uhi", "hep", "boost-histogram", "physics"]
+categories = ["science", "parser-implementations", "encoding"]
+readme = "README.md"
+authors = ["Derek Grove <derek.william.grove@cern.ch>"]
+repository = "https://gitlab.cern.ch/dgrove/hep-hist"
+edition = "2021"
+# zip 7.3 needs 1.83 and hep-root 0.3 (the root feature) 1.87; checked with cargo +1.87 test --all-features.
+rust-version = "1.87"
+license = "MIT"
+
+[features]
+# Conversions from and to hep-root's histograms.
+root = ["dep:hep-root"]
+
+[dependencies]
+thiserror = "2"
+serde_json = "1"
+# Stored (uncompressed) entries only, as uhi writes them; zip 7.4 and later need Rust 1.88.
+zip = { version = "~7.3", default-features = false }
+hep-root = { version = "0.3", optional = true }
+
+[package.metadata.docs.rs]
+all-features = true

@@ -1,0 +1,1 @@
+{"empty": {"uhi_schema": 1, "axes": [{"type": "variable", "edges": [0.0, 1.0, 3.0, 6.0], "underflow": true, "overflow": true, "circular": false}], "storage": {"type": "mean"}}, "scalar_list": {"uhi_schema": 1, "axes": [], "storage": {"type": "weighted", "values": [2.5], "variances": [1.5]}}}

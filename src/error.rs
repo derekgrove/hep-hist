@@ -1,0 +1,39 @@
+//! The one error type of the crate.
+
+/// What went wrong reading, writing, checking or converting a histogram.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// Input that does not follow the UHI schema, or a histogram whose parts do not fit together: `at` is where
+    /// (`axes[1].edges`, `storage.values`, preceded by the histogram's name or zip entry when there is one) and
+    /// `reason` why.
+    #[error("{at}: {reason}")]
+    Invalid { at: String, reason: String },
+    /// Something valid that this crate does not read, write or convert, named.
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    /// Text that is not JSON (`serde_json` says where).
+    #[error("JSON syntax: {0}")]
+    Json(#[from] serde_json::Error),
+    /// A zip archive that the `zip` crate cannot read or write.
+    #[error("zip: {0}")]
+    Zip(#[from] ::zip::result::ZipError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+pub(crate) fn invalid(at: impl Into<String>, reason: impl Into<String>) -> Error {
+    Error::Invalid { at: at.into(), reason: reason.into() }
+}
+
+/// `at` and `key` joined as a path: `axes[0]` and `edges` give `axes[0].edges`; after a zip entry's `h.json:`,
+/// no dot.
+pub(crate) fn join(at: &str, key: &str) -> String {
+    if at.is_empty() || at.ends_with(':') {
+        format!("{at}{key}")
+    } else {
+        format!("{at}.{key}")
+    }
+}

@@ -1,0 +1,1 @@
+{"uhi_schema": 1, "writer_info": {"boost-histogram": {"version": "1.8.1"}}, "axes": [{"type": "regular", "lower": 0.0, "upper": 2.0, "bins": 2, "underflow": false, "overflow": false, "circular": false}], "storage": {"type": "weighted_mean", "sum_of_weights": [2.0, 0.0], "sum_of_weights_squared": [2.0, 0.0], "values": [2.0, 0.0], "variances": [2.0, NaN]}}
