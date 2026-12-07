@@ -49,6 +49,6 @@ The oracle runner checks:
 ## 3. Public CI pipelines
 
 - **GitHub Actions** ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)): runs the full Rust matrix (`fmt`, default & `--all-features` tests, doctests, `clippy -D warnings`, `rustdoc -D warnings`), **Rust 1.87 MSRV verification**, and `./tests/vectors/verify_all.sh --skip-cargo --prebuilt target/release/examples --require-oracles` inside the official CERN ROOT 6.38 container (`rootproject/root:6.38.00-ubuntu25.10`) on every push and pull request.
-- **CERN GitLab CI** ([`.gitlab-ci.yml`](../.gitlab-ci.yml)): runs locked default tests, `--all-features` tests, doctests, `clippy -D warnings`, `cargo fmt --check`, and `rustdoc -D warnings` on every push.
+- **CERN GitLab CI** ([`.gitlab-ci.yml`](../.gitlab-ci.yml)): runs the same locked Rust matrix (`fmt`, default & `--all-features` tests, doctests, `clippy -D warnings`, `rustdoc -D warnings`), Rust 1.87 MSRV verification, and live CERN ROOT 6.38 + UHI 1.2+ oracle on every push.
 
 See [`tests/vectors/README.md`](../tests/vectors/README.md) for fixture provenance and regeneration instructions.

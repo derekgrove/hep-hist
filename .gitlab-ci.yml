@@ -1,10 +1,48 @@
-# Build, test, lint, format, and doc-check on every push, with the Rust image from CERN's mirror of Docker Hub.
+# Build, test, lint, MSRV-check, and verify against official CERN ROOT 6.38, uhi 1.2+, boost-histogram, hist, and uproot on every push.
+stages:
+  - test
+  - oracle
+
 test:
-  image: registry.cern.ch/docker.io/library/rust:1.91
+  stage: test
+  image: registry.cern.ch/docker.io/library/rust:1.91-bookworm
   script:
+    - rustup component add clippy rustfmt
+    - cargo fmt --check
     - cargo test --all-targets --locked
     - cargo test --all-targets --all-features --locked
     - cargo test --doc --all-features --locked
+    - cargo clippy --all-targets --locked -- -D warnings
     - cargo clippy --all-targets --all-features --locked -- -D warnings
-    - cargo fmt --check
     - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
+    - cargo build --release --examples --all-features --locked
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - target/release/examples/uhi_vectors
+      - target/release/examples/uhi_interop
+      - target/release/examples/root_to_uhi
+      - target/release/examples/uhi_to_root
+
+msrv:
+  stage: test
+  image: registry.cern.ch/docker.io/library/rust:1.87-bookworm
+  script:
+    - cargo check --all-targets --locked
+    - cargo check --all-targets --all-features --locked
+    - cargo test --lib --all-features --locked
+
+oracle:
+  stage: oracle
+  image: registry.cern.ch/docker.io/rootproject/root:6.38.00-ubuntu25.10
+  needs:
+    - job: test
+      artifacts: true
+  script:
+    - chmod +x target/release/examples/* tests/vectors/verify_all.sh
+    - |
+      if ! python3 -m pip --version >/dev/null 2>&1; then
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip
+      fi
+      python3 -m pip install --break-system-packages --quiet "uhi[schema]>=1.2.1" "boost-histogram>=1.8.1" "hist>=2.12.1" "uproot>=5.7.7" awkward numpy
+    - ./tests/vectors/verify_all.sh --skip-cargo --prebuilt target/release/examples --require-oracles

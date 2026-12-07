@@ -22,7 +22,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: uhi_vectors write|check <dir>".into());
     };
     let dir = Path::new(dir);
-    let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/python");
+    let python = if Path::new("tests/vectors/python").exists() {
+        std::path::PathBuf::from("tests/vectors/python")
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/python")
+    };
     let histograms = catalogue::catalogue();
     match command.as_str() {
         "write" => {

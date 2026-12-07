@@ -550,8 +550,12 @@ fn back(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
 
 fn filled(dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir(dir)?;
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/python/filled.json");
+    let rel = std::path::Path::new("tests/vectors/python/filled.json");
+    let path = if rel.exists() {
+        rel.to_path_buf()
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/python/filled.json")
+    };
     let histograms = hep_hist::json::from_str_named(&std::fs::read_to_string(path)?)?;
     let mut out = hep_root::write::Directory::new();
     let mut written = 0;
