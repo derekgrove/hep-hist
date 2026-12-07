@@ -20,6 +20,10 @@ pub enum Error {
     Zip(#[from] ::zip::result::ZipError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// hep-root's reader failed (feature `root`).
+    #[cfg(feature = "root")]
+    #[error("ROOT: {0}")]
+    Root(#[from] hep_root::Error),
     /// hep-root's writer refused an object or a file (feature `root`).
     #[cfg(feature = "root")]
     #[error("ROOT writer: {0}")]
@@ -29,7 +33,10 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 pub(crate) fn invalid(at: impl Into<String>, reason: impl Into<String>) -> Error {
-    Error::Invalid { at: at.into(), reason: reason.into() }
+    Error::Invalid {
+        at: at.into(),
+        reason: reason.into(),
+    }
 }
 
 /// `at` and `key` joined as a path: `axes[0]` and `edges` give `axes[0].edges`; after a zip entry's `h.json:`,

@@ -12,7 +12,9 @@ use hep_root::{classify, LocalFile, ObjectKind, RootFile};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, input, dir] = args.as_slice() else { return Err("usage: root_to_uhi <file.root> <dir>".into()) };
+    let [_, input, dir] = args.as_slice() else {
+        return Err("usage: root_to_uhi <file.root> <dir>".into());
+    };
     let dir = std::path::Path::new(dir);
     std::fs::create_dir(dir)?;
     let file = RootFile::open(LocalFile::open(input)?)?;
@@ -20,19 +22,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut written, mut written_back) = (0, 0);
     let mut pending = vec![String::new()];
     while let Some(path) = pending.pop() {
-        let keys = if path.is_empty() { file.keys().to_vec() } else { file.directory_keys_at(&path)? };
+        let keys = if path.is_empty() {
+            file.keys().to_vec()
+        } else {
+            file.directory_keys_at(&path)?
+        };
         for key in hep_root::file::latest_cycles(&keys) {
-            let full = if path.is_empty() { key.name.clone() } else { format!("{path}/{}", key.name) };
-            let converted: Result<Histogram, Box<dyn std::error::Error>> = match classify(&key.class_name) {
-                ObjectKind::Directory => {
-                    pending.push(full);
-                    continue;
-                }
-                ObjectKind::Histogram { .. } => file.any_histogram_at(&full).map_err(Into::into).and_then(|h| Ok((&h).try_into()?)),
-                ObjectKind::Profile { dimension: 1 } => file.profile_at(&full).map_err(Into::into).and_then(|h| Ok((&h).try_into()?)),
-                ObjectKind::Profile { .. } => file.profile2d_at(&full).map_err(Into::into).and_then(|h| Ok((&h).try_into()?)),
-                _ => continue,
+            let full = if path.is_empty() {
+                key.name.clone()
+            } else {
+                format!("{path}/{}", key.name)
             };
+            let converted: Result<Histogram, Box<dyn std::error::Error>> =
+                match classify(&key.class_name) {
+                    ObjectKind::Directory => {
+                        pending.push(full);
+                        continue;
+                    }
+                    ObjectKind::Histogram { .. } => file
+                        .any_histogram_at(&full)
+                        .map_err(Into::into)
+                        .and_then(|h| Ok((&h).try_into()?)),
+                    ObjectKind::Profile { dimension: 1 } => file
+                        .profile_at(&full)
+                        .map_err(Into::into)
+                        .and_then(|h| Ok((&h).try_into()?)),
+                    ObjectKind::Profile { dimension: 2 } => file
+                        .profile2d_at(&full)
+                        .map_err(Into::into)
+                        .and_then(|h| Ok((&h).try_into()?)),
+                    ObjectKind::Profile { dimension: 3 } => file
+                        .profile3d_at(&full)
+                        .map_err(Into::into)
+                        .and_then(|h| Ok((&h).try_into()?)),
+                    ObjectKind::NdHistogram => file
+                        .nd_histogram_at(&full)
+                        .map_err(Into::into)
+                        .and_then(|h| Ok((&h).try_into()?)),
+                    ObjectKind::SparseHistogram => file
+                        .sparse_histogram_at(&full)
+                        .map_err(Into::into)
+                        .and_then(|h| Ok((&h).try_into()?)),
+                    _ => continue,
+                };
             let h = match converted {
                 Ok(h) => h,
                 Err(e) => {

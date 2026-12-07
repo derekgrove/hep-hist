@@ -3,6 +3,8 @@
 //! Every array holds one number per cell of the histogram, flow bins included, in row-major order: the last axis
 //! varies fastest, as NumPy lays out the arrays `hist` and `boost-histogram` return with `flow=True`.
 
+use crate::metadata::slice_f64_eq_bits;
+
 /// A storage type, without its data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageType {
@@ -31,7 +33,12 @@ impl StorageType {
             StorageType::Int | StorageType::Double => &["values"],
             StorageType::Weighted => &["values", "variances"],
             StorageType::Mean => &["counts", "values", "variances"],
-            StorageType::WeightedMean => &["sum_of_weights", "sum_of_weights_squared", "values", "variances"],
+            StorageType::WeightedMean => &[
+                "sum_of_weights",
+                "sum_of_weights_squared",
+                "values",
+                "variances",
+            ],
         }
     }
 
@@ -58,11 +65,27 @@ impl StorageType {
 pub enum Storage {
     /// A storage with its type only and no bins (metadata-only): reading the values gives zeros.
     Empty(StorageType),
-    Int { values: Vec<i64> },
-    Double { values: Vec<f64> },
-    Weighted { values: Vec<f64>, variances: Vec<f64> },
-    Mean { counts: Vec<f64>, values: Vec<f64>, variances: Vec<f64> },
-    WeightedMean { sum_of_weights: Vec<f64>, sum_of_weights_squared: Vec<f64>, values: Vec<f64>, variances: Vec<f64> },
+    Int {
+        values: Vec<i64>,
+    },
+    Double {
+        values: Vec<f64>,
+    },
+    Weighted {
+        values: Vec<f64>,
+        variances: Vec<f64>,
+    },
+    Mean {
+        counts: Vec<f64>,
+        values: Vec<f64>,
+        variances: Vec<f64>,
+    },
+    WeightedMean {
+        sum_of_weights: Vec<f64>,
+        sum_of_weights_squared: Vec<f64>,
+        values: Vec<f64>,
+        variances: Vec<f64>,
+    },
 }
 
 /// One array of a storage, borrowed.
@@ -91,13 +114,25 @@ impl Storage {
     pub fn zeros(storage_type: StorageType, cells: usize) -> Storage {
         let z = || vec![0.0; cells];
         match storage_type {
-            StorageType::Int => Storage::Int { values: vec![0; cells] },
+            StorageType::Int => Storage::Int {
+                values: vec![0; cells],
+            },
             StorageType::Double => Storage::Double { values: z() },
-            StorageType::Weighted => Storage::Weighted { values: z(), variances: z() },
-            StorageType::Mean => Storage::Mean { counts: z(), values: z(), variances: z() },
-            StorageType::WeightedMean => {
-                Storage::WeightedMean { sum_of_weights: z(), sum_of_weights_squared: z(), values: z(), variances: vec![f64::NAN; cells] }
-            }
+            StorageType::Weighted => Storage::Weighted {
+                values: z(),
+                variances: z(),
+            },
+            StorageType::Mean => Storage::Mean {
+                counts: z(),
+                values: z(),
+                variances: z(),
+            },
+            StorageType::WeightedMean => Storage::WeightedMean {
+                sum_of_weights: z(),
+                sum_of_weights_squared: z(),
+                values: z(),
+                variances: vec![f64::NAN; cells],
+            },
         }
     }
 
@@ -112,6 +147,74 @@ impl Storage {
         }
     }
 
+    /// Whether this is [`Storage::Empty`] (metadata-only, holding no bin arrays).
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Storage::Empty(_))
+    }
+
+    /// Turns [`Storage::Empty`] into [`Storage::zeros`] of `cells` cells; returns a dense storage unchanged.
+    pub fn into_dense(self, cells: usize) -> Storage {
+        match self {
+            Storage::Empty(t) => Storage::zeros(t, cells),
+            dense => dense,
+        }
+    }
+
+    /// Bit-exact equality: all `NaN` floats compare equal and non-NaN floats are compared by `to_bits()`.
+    pub fn eq_bits(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Storage::Empty(a), Storage::Empty(b)) => a == b,
+            (Storage::Int { values: a }, Storage::Int { values: b }) => a == b,
+            (Storage::Double { values: a }, Storage::Double { values: b }) => {
+                slice_f64_eq_bits(a, b)
+            }
+            (
+                Storage::Weighted {
+                    values: av,
+                    variances: ae,
+                },
+                Storage::Weighted {
+                    values: bv,
+                    variances: be,
+                },
+            ) => slice_f64_eq_bits(av, bv) && slice_f64_eq_bits(ae, be),
+            (
+                Storage::Mean {
+                    counts: ac,
+                    values: av,
+                    variances: ae,
+                },
+                Storage::Mean {
+                    counts: bc,
+                    values: bv,
+                    variances: be,
+                },
+            ) => {
+                slice_f64_eq_bits(ac, bc) && slice_f64_eq_bits(av, bv) && slice_f64_eq_bits(ae, be)
+            }
+            (
+                Storage::WeightedMean {
+                    sum_of_weights: aw,
+                    sum_of_weights_squared: aw2,
+                    values: av,
+                    variances: ae,
+                },
+                Storage::WeightedMean {
+                    sum_of_weights: bw,
+                    sum_of_weights_squared: bw2,
+                    values: bv,
+                    variances: be,
+                },
+            ) => {
+                slice_f64_eq_bits(aw, bw)
+                    && slice_f64_eq_bits(aw2, bw2)
+                    && slice_f64_eq_bits(av, bv)
+                    && slice_f64_eq_bits(ae, be)
+            }
+            _ => false,
+        }
+    }
+
     /// Each array with its schema key, in the order of `StorageType::keys`; none for an empty storage.
     pub fn arrays(&self) -> Vec<(&'static str, ArrayRef<'_>)> {
         use ArrayRef::Float;
@@ -119,11 +222,26 @@ impl Storage {
             Storage::Empty(_) => vec![],
             Storage::Int { values } => vec![("values", ArrayRef::Int(values))],
             Storage::Double { values } => vec![("values", Float(values))],
-            Storage::Weighted { values, variances } => vec![("values", Float(values)), ("variances", Float(variances))],
-            Storage::Mean { counts, values, variances } => {
-                vec![("counts", Float(counts)), ("values", Float(values)), ("variances", Float(variances))]
+            Storage::Weighted { values, variances } => {
+                vec![("values", Float(values)), ("variances", Float(variances))]
             }
-            Storage::WeightedMean { sum_of_weights, sum_of_weights_squared, values, variances } => vec![
+            Storage::Mean {
+                counts,
+                values,
+                variances,
+            } => {
+                vec![
+                    ("counts", Float(counts)),
+                    ("values", Float(values)),
+                    ("variances", Float(variances)),
+                ]
+            }
+            Storage::WeightedMean {
+                sum_of_weights,
+                sum_of_weights_squared,
+                values,
+                variances,
+            } => vec![
                 ("sum_of_weights", Float(sum_of_weights)),
                 ("sum_of_weights_squared", Float(sum_of_weights_squared)),
                 ("values", Float(values)),

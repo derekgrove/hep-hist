@@ -32,7 +32,14 @@ impl Array {
             Numbers::Float(v) => v
                 .iter()
                 .enumerate()
-                .map(|(k, &x)| integer(x).ok_or_else(|| invalid(at, format!("number {k} is {x}, not an integer of an int storage (64-bit)"))))
+                .map(|(k, &x)| {
+                    integer(x).ok_or_else(|| {
+                        invalid(
+                            at,
+                            format!("number {k} is {x}, not an integer of an int storage (64-bit)"),
+                        )
+                    })
+                })
                 .collect(),
         }
     }

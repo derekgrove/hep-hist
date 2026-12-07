@@ -32,7 +32,7 @@ Every file here is synthetic and made by a script next to it. Versions used:
 - `other.json`: an empty (metadata-only) `mean` storage, and the single value of a histogram without axes given as a
   list of one.
 - `dtypes.zip`: `.npy` arrays of `<f4`, `<i4`, `|u1`, `>i2` and `>f8`, and a Fortran-ordered array.
-- `deflated.zip`: an archive written with `ZIP_DEFLATED`, which hep-hist refuses by name.
+- `deflated.zip`: an archive written with `ZIP_DEFLATED`, read via hep-hist's pure-Rust Deflate (`zlib-rs`) support.
 
 `tests/python.rs` reads all of them: the 95 histograms of both files equal the catalogue (axes, metadata and every
 number), the 735 numbers of the filled set read from `filled.json` are bit for bit those of the `.npy` entries of
@@ -101,11 +101,12 @@ back, 2554 numbers, no difference.
 
 ## ROOT writing: the catalogue of `examples/uhi_to_root.rs`
 
-`examples/uhi_to_root.rs` makes 37 synthetic histograms that cover what `root::to_root` decides: 1 to 3 axes;
+`examples/uhi_to_root.rs` makes 38 synthetic histograms that cover what `root::to_root` decides: 1 to 3 axes;
 regular, variable, string and integer category and boolean axes, with and without flow bins; int, double, weighted,
-mean and weighted_mean storages, and empty ones; mean storages of one and two axes; and six it refuses (no axis,
-four axes, a reversed regular axis, three axes of means, a category axis without categories, an int value an `f64`
-does not hold). `compare_root_writers.py` writes the same histograms with uproot and compares what PyROOT reads:
+mean and weighted_mean storages, and empty ones; mean and weighted_mean storages of one, two, and three axes
+(`TProfile`, `TProfile2D`, `TProfile3D`); and five it refuses (no axis, four axes, a reversed regular axis, a
+category axis without categories, an int value an `f64` does not hold). `compare_root_writers.py` writes the same
+histograms with uproot and compares what PyROOT reads:
 
     cargo run --features root --example uhi_to_root -- write <dir>     # catalogue.json, hephist.root
     python tests/vectors/compare_root_writers.py uproot <dir>          # ROOT side: uproot.root
@@ -134,3 +135,20 @@ of `growth_str_unfilled`, for which uproot writes a ROOT axis of 0 bins), uproot
 titled with it by hep-hist, with its name by uproot. Every axis title agrees, hist's unlabelled axes (`{"name":
 "pt", "label": ""}`) titled with their name. uproot refuses 10: int storages ("no TH1* subclasses correspond to
 TArrayL", Int64 and AtomicInt64), a 2D mean, and a mean axis without underflow (a broadcast error).
+
+## Sparse JSON, deflated ZIP, merging, and UHI-in-RNTuple: `verify_interop.py` & `verify_all.sh`
+
+    cargo run --features root --example uhi_interop -- write <dir>
+    python3 tests/vectors/verify_interop.py check <dir>
+    cargo run --features root --example uhi_interop -- read <dir>
+
+Or run all pure-Rust suites and every live cross-tool oracle in one command:
+
+    ./tests/vectors/verify_all.sh
+
+`verify_interop.py` validates Rust-written sparse JSON and deflated+sparse ZIP archives against the UHI 1.2.1 JSON
+schemas and `uhi.io.zip.read`, checks `Histogram::add` on non-dyadic `WeightedMean` weights against
+`boost-histogram`, reads Rust-written Format 1.0 UHI-in-RNTuples (dense, sparse+zlib, scalar, multi-directory) in
+both `uhi.io.uproot.read` and `ROOT::RNTupleReader`, writes dense and sparse RNTuples back via both
+`uhi.io.uproot.write` and `ROOT::RNTupleWriter`, and has `uhi_interop read` assert bit-exact round-trip equality in
+Rust. See [`docs/verification.md`](../../docs/verification.md) for the full test matrix and public CI setup.

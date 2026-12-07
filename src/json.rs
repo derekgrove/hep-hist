@@ -26,24 +26,114 @@
 //! ```
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::str::FromStr;
 
 use crate::array::{integer, Array, Numbers};
 use crate::axis::{Axis, AxisKind};
 use crate::error::{invalid, join, Error, Result};
 use crate::histogram::{cell_count, too_many, Histogram, MAX_AXES, MAX_CELLS};
 use crate::metadata::{Metadata, MetadataValue, WriterInfo};
-use crate::npy;
 use crate::storage::{ArrayRef, Storage, StorageType};
 use crate::tree::{self, Node};
 
 type Map = BTreeMap<String, Node>;
 
+/// The content of a UHI JSON file (`histograms.schema.json`): either one histogram (`uhi_schema` at the top) or
+/// a dictionary of named histograms.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonFile {
+    Single(Histogram),
+    Named(BTreeMap<String, Histogram>),
+}
+
+impl JsonFile {
+    /// Reads either form of a UHI JSON file from text.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(text: &str) -> Result<JsonFile> {
+        read_str(text)
+    }
+
+    /// Reads either form of a UHI JSON file from a reader.
+    pub fn from_reader<R: Read>(reader: R) -> Result<JsonFile> {
+        read_reader(reader)
+    }
+
+    /// Reads either form of a UHI JSON file from `path`.
+    pub fn read_file(path: impl AsRef<Path>) -> Result<JsonFile> {
+        read_any_file(path)
+    }
+}
+
+impl FromStr for JsonFile {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<JsonFile> {
+        read_str(text)
+    }
+}
+
+/// Options for writing JSON histograms.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WriteOptions {
+    /// Emit sparse storages (`uhi.io.to_sparse` semantics).
+    pub sparse: bool,
+    /// Format with 2-space indentation.
+    pub pretty: bool,
+}
+
+impl WriteOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_sparse(mut self, sparse: bool) -> Self {
+        self.sparse = sparse;
+        self
+    }
+
+    pub fn with_pretty(mut self, pretty: bool) -> Self {
+        self.pretty = pretty;
+        self
+    }
+}
+
+fn read_all<R: Read>(mut reader: R) -> Result<String> {
+    let mut text = String::new();
+    reader.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn named_from_map(map: &mut Map) -> Result<BTreeMap<String, Histogram>> {
+    let mut budget = Budget::new();
+    let mut out = BTreeMap::new();
+    for (name, v) in map {
+        if name.is_empty() {
+            return Err(invalid("", "a histogram name is empty"));
+        }
+        out.insert(
+            name.clone(),
+            histogram(v, &format!("[{name:?}]"), &mut NoArrays, &mut budget)?,
+        );
+    }
+    Ok(out)
+}
+
 /// Reads a file holding one histogram (the form with `uhi_schema` at the top). A file of named histograms is
-/// refused: read it with `from_str_named`.
+/// refused: read it with `from_str_named` or `read_str`.
 /// Sparse storages can make it allocate up to 2 GiB whatever the size of the file; the crate documentation
 /// ("What reading allocates") says what a file can make it allocate.
 pub fn from_str(text: &str) -> Result<Histogram> {
     let mut value = parse(text)?;
+    if !matches!(value, Node::Map(_)) {
+        return Err(invalid(
+            "",
+            format!("an object expected, not {}", value.kind()),
+        ));
+    }
     if !is_single(&value) {
         return Err(invalid("", "this file holds named histograms (no uhi_schema at the top): read it with from_str_named"));
     }
@@ -51,52 +141,217 @@ pub fn from_str(text: &str) -> Result<Histogram> {
 }
 
 /// Reads a file holding a dictionary of named histograms. A file holding one histogram is refused: read it with
-/// `from_str`.
+/// `from_str` or `read_str`.
 /// Sparse storages can make it allocate up to 2 GiB whatever the size of the file; the crate documentation
 /// ("What reading allocates") says what a file can make it allocate.
 pub fn from_str_named(text: &str) -> Result<BTreeMap<String, Histogram>> {
     let mut value = parse(text)?;
     if is_single(&value) {
-        return Err(invalid("", "this file holds one histogram (uhi_schema at the top): read it with from_str"));
+        return Err(invalid(
+            "",
+            "this file holds one histogram (uhi_schema at the top): read it with from_str",
+        ));
     }
-    let Node::Map(map) = &mut value else { return Err(invalid("", format!("an object expected, not {}", value.kind()))) };
-    let mut budget = Budget::new();
-    let mut out = BTreeMap::new();
-    for (name, v) in map {
-        if name.is_empty() {
-            return Err(invalid("", "a histogram name is empty"));
-        }
-        out.insert(name.clone(), histogram(v, &format!("[{name:?}]"), &mut NoArrays, &mut budget)?);
-    }
-    Ok(out)
+    let Node::Map(map) = &mut value else {
+        return Err(invalid(
+            "",
+            format!("an object expected, not {}", value.kind()),
+        ));
+    };
+    named_from_map(map)
 }
 
-/// One histogram as JSON, the arrays inline (checked with `Histogram::validate` first).
+/// Reads either form of a UHI JSON file (`histograms.schema.json`): one histogram (`uhi_schema` at the top) or
+/// a dictionary of named histograms, in a single pass.
+pub fn read_str(text: &str) -> Result<JsonFile> {
+    let mut value = parse(text)?;
+    if !matches!(value, Node::Map(_)) {
+        return Err(invalid(
+            "",
+            format!("an object expected, not {}", value.kind()),
+        ));
+    }
+    if is_single(&value) {
+        Ok(JsonFile::Single(histogram(
+            &mut value,
+            "",
+            &mut NoArrays,
+            &mut Budget::new(),
+        )?))
+    } else {
+        let Node::Map(map) = &mut value else {
+            unreachable!()
+        };
+        Ok(JsonFile::Named(named_from_map(map)?))
+    }
+}
+
+/// Reads one histogram from a JSON reader.
+pub fn from_reader<R: Read>(reader: R) -> Result<Histogram> {
+    from_str(&read_all(reader)?)
+}
+
+/// Reads a dictionary of named histograms from a JSON reader.
+pub fn from_reader_named<R: Read>(reader: R) -> Result<BTreeMap<String, Histogram>> {
+    from_str_named(&read_all(reader)?)
+}
+
+/// Reads either form of a UHI JSON file from a reader.
+pub fn read_reader<R: Read>(reader: R) -> Result<JsonFile> {
+    read_str(&read_all(reader)?)
+}
+
+/// Reads one histogram from the JSON file at `path`.
+pub fn read_file(path: impl AsRef<Path>) -> Result<Histogram> {
+    from_str(&std::fs::read_to_string(path)?)
+}
+
+/// Reads a dictionary of named histograms from the JSON file at `path`.
+pub fn read_file_named(path: impl AsRef<Path>) -> Result<BTreeMap<String, Histogram>> {
+    from_str_named(&std::fs::read_to_string(path)?)
+}
+
+/// Reads either form of a UHI JSON file from `path`.
+pub fn read_any_file(path: impl AsRef<Path>) -> Result<JsonFile> {
+    read_str(&std::fs::read_to_string(path)?)
+}
+
+/// One histogram as compact JSON, the arrays inline (checked with `Histogram::validate` first).
 pub fn to_string(histogram: &Histogram) -> Result<String> {
+    to_string_with(histogram, &WriteOptions::default())
+}
+
+/// One histogram as 2-space indented JSON, the arrays inline.
+pub fn to_string_pretty(histogram: &Histogram) -> Result<String> {
+    to_string_with(histogram, &WriteOptions::new().with_pretty(true))
+}
+
+/// One histogram as compact JSON with sparse storage (`uhi.io.to_sparse` semantics).
+pub fn to_string_sparse(histogram: &Histogram) -> Result<String> {
+    to_string_with(histogram, &WriteOptions::new().with_sparse(true))
+}
+
+/// One histogram as JSON with the given [`WriteOptions`].
+pub fn to_string_with(histogram: &Histogram, options: &WriteOptions) -> Result<String> {
     histogram.validate()?;
     let mut out = String::new();
-    write_histogram(&mut out, histogram, &mut Sink::Inline);
-    Ok(out)
+    write_histogram_sink(&mut out, histogram, &mut InlineSink, options.sparse);
+    Ok(if options.pretty { prettify(&out) } else { out })
 }
 
-/// Named histograms as one JSON object, in the order given. Names must be unique and not empty, and
+/// Named histograms as one compact JSON object, in the order given. Names must be unique and not empty, and
 /// `uhi_schema` is not a name (it marks the file of one histogram).
-pub fn to_string_named<'a, N: AsRef<str>>(histograms: impl IntoIterator<Item = (N, &'a Histogram)>) -> Result<String> {
+pub fn to_string_named<'a, N: AsRef<str>>(
+    histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
+) -> Result<String> {
+    to_string_named_with(histograms, &WriteOptions::default())
+}
+
+/// Named histograms as one 2-space indented JSON object, in the order given.
+pub fn to_string_named_pretty<'a, N: AsRef<str>>(
+    histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
+) -> Result<String> {
+    to_string_named_with(histograms, &WriteOptions::new().with_pretty(true))
+}
+
+/// Named histograms as one compact JSON object with sparse storages (`uhi.io.to_sparse` semantics).
+pub fn to_string_named_sparse<'a, N: AsRef<str>>(
+    histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
+) -> Result<String> {
+    to_string_named_with(histograms, &WriteOptions::new().with_sparse(true))
+}
+
+/// Named histograms as one JSON object with the given [`WriteOptions`], in the order given.
+pub fn to_string_named_with<'a, N: AsRef<str>>(
+    histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
+    options: &WriteOptions,
+) -> Result<String> {
     let mut out = String::from("{");
     let mut names = HashSet::new();
     for (name, h) in histograms {
         let name = name.as_ref();
         check_name(name, &mut names)?;
-        h.validate().map_err(|e| prefixed(e, &format!("[{name:?}]")))?;
+        h.validate()
+            .map_err(|e| prefixed(e, &format!("[{name:?}]")))?;
         if out.len() > 1 {
             out.push(',');
         }
         push_string(&mut out, name);
         out.push(':');
-        write_histogram(&mut out, h, &mut Sink::Inline);
+        write_histogram_sink(&mut out, h, &mut InlineSink, options.sparse);
     }
     out.push('}');
-    Ok(out)
+    Ok(if options.pretty { prettify(&out) } else { out })
+}
+
+/// Writes one histogram as compact JSON to `writer`.
+pub fn to_writer<W: Write>(writer: W, histogram: &Histogram) -> Result<()> {
+    to_writer_with(writer, histogram, &WriteOptions::default())
+}
+
+/// Writes one histogram as JSON to `writer` with the given [`WriteOptions`].
+pub fn to_writer_with<W: Write>(
+    mut writer: W,
+    histogram: &Histogram,
+    options: &WriteOptions,
+) -> Result<()> {
+    let text = to_string_with(histogram, options)?;
+    writer.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// Writes named histograms as one compact JSON object to `writer`.
+pub fn to_writer_named<'a, W: Write, N: AsRef<str>>(
+    writer: W,
+    histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
+) -> Result<()> {
+    to_writer_named_with(writer, histograms, &WriteOptions::default())
+}
+
+/// Writes named histograms as one JSON object to `writer` with the given [`WriteOptions`].
+pub fn to_writer_named_with<'a, W: Write, N: AsRef<str>>(
+    mut writer: W,
+    histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
+    options: &WriteOptions,
+) -> Result<()> {
+    let text = to_string_named_with(histograms, options)?;
+    writer.write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// Writes one histogram as compact JSON to a new file at `path`.
+pub fn write_file(path: impl AsRef<Path>, histogram: &Histogram) -> Result<()> {
+    write_file_with(path, histogram, &WriteOptions::default())
+}
+
+/// Writes one histogram as JSON to a new file at `path` with the given [`WriteOptions`].
+pub fn write_file_with(
+    path: impl AsRef<Path>,
+    histogram: &Histogram,
+    options: &WriteOptions,
+) -> Result<()> {
+    let text = to_string_with(histogram, options)?;
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
+/// Writes named histograms as one compact JSON object to a new file at `path`.
+pub fn write_file_named<'a, N: AsRef<str>>(
+    path: impl AsRef<Path>,
+    histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
+) -> Result<()> {
+    write_file_named_with(path, histograms, &WriteOptions::default())
+}
+
+/// Writes named histograms as one JSON object to a new file at `path` with the given [`WriteOptions`].
+pub fn write_file_named_with<'a, N: AsRef<str>>(
+    path: impl AsRef<Path>,
+    histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
+    options: &WriteOptions,
+) -> Result<()> {
+    let text = to_string_named_with(histograms, options)?;
+    std::fs::write(path, text)?;
+    Ok(())
 }
 
 pub(crate) fn check_name(name: &str, names: &mut HashSet<String>) -> Result<()> {
@@ -123,9 +378,13 @@ fn is_single(value: &Node) -> bool {
 // ---------------------------------------------------------------------------------------------------------------
 // Reading
 
-/// How arrays given as strings (paths to `.npy` entries of a zip file) are loaded.
+/// How arrays given as strings (paths to `.npy` entries of a zip file or RNTuple fields) are loaded.
 pub(crate) trait Arrays {
     fn load(&mut self, path: &str, at: &str) -> Result<Array>;
+    /// True when external arrays are stored flattened 1D (UHI-in-RNTuple).
+    fn flat_arrays(&self) -> bool {
+        false
+    }
 }
 
 struct NoArrays;
@@ -143,7 +402,9 @@ pub(crate) struct Budget {
 
 impl Budget {
     pub(crate) fn new() -> Self {
-        Budget { sparse_numbers: MAX_CELLS }
+        Budget {
+            sparse_numbers: MAX_CELLS,
+        }
     }
 }
 
@@ -195,7 +456,13 @@ fn object_mut<'v>(v: &'v mut Node, at: &str) -> Result<&'v mut Map> {
 /// `additionalProperties: false`, and the required keys.
 fn check_keys(map: &Map, at: &str, what: &str, allowed: &[&str], required: &[&str]) -> Result<()> {
     if let Some(k) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(invalid(at, format!("unknown key {k:?} in {what} (its keys are {})", allowed.join(", "))));
+        return Err(invalid(
+            at,
+            format!(
+                "unknown key {k:?} in {what} (its keys are {})",
+                allowed.join(", ")
+            ),
+        ));
     }
     if let Some(k) = required.iter().find(|k| !map.contains_key(**k)) {
         return Err(invalid(at, format!("{what} needs the key {k:?}")));
@@ -206,7 +473,10 @@ fn check_keys(map: &Map, at: &str, what: &str, allowed: &[&str], required: &[&st
 fn get_bool(map: &Map, key: &str, at: &str) -> Result<bool> {
     match &map[key] {
         Node::Bool(b) => Ok(*b),
-        v => Err(invalid(join(at, key), format!("a boolean expected, not {}", kind(v)))),
+        v => Err(invalid(
+            join(at, key),
+            format!("a boolean expected, not {}", kind(v)),
+        )),
     }
 }
 
@@ -215,7 +485,10 @@ fn get_f64(map: &Map, key: &str, at: &str) -> Result<f64> {
     match number(v) {
         Some(Num::Int(i)) => Ok(i as f64),
         Some(Num::Float(x)) => Ok(x),
-        None => Err(invalid(join(at, key), format!("a number expected, not {}", kind(v)))),
+        None => Err(invalid(
+            join(at, key),
+            format!("a number expected, not {}", kind(v)),
+        )),
     }
 }
 
@@ -227,7 +500,15 @@ fn metadata(v: &Node, at: &str) -> Result<Metadata> {
             (Node::Bool(b), _) => MetadataValue::Bool(*b),
             (_, Some(Num::Int(i))) => MetadataValue::Integer(i),
             (_, Some(Num::Float(x))) => MetadataValue::Float(x),
-            _ => return Err(invalid(join(at, key), format!("a metadata value is a string, a number or a boolean, not {}", kind(v)))),
+            _ => {
+                return Err(invalid(
+                    join(at, key),
+                    format!(
+                        "a metadata value is a string, a number or a boolean, not {}",
+                        kind(v)
+                    ),
+                ))
+            }
         };
         out.insert(key.clone(), value);
     }
@@ -245,18 +526,42 @@ fn writer_info(v: &Node, at: &str) -> Result<WriterInfo> {
 const HISTOGRAM_KEYS: &[&str] = &["uhi_schema", "writer_info", "metadata", "axes", "storage"];
 
 /// One histogram; `at` names it in errors.
-pub(crate) fn histogram(v: &mut Node, at: &str, arrays: &mut dyn Arrays, budget: &mut Budget) -> Result<Histogram> {
+pub(crate) fn histogram(
+    v: &mut Node,
+    at: &str,
+    arrays: &mut dyn Arrays,
+    budget: &mut Budget,
+) -> Result<Histogram> {
     let map = object_mut(v, at)?;
-    check_keys(map, at, "a histogram", HISTOGRAM_KEYS, &["uhi_schema", "axes", "storage"])?;
+    check_keys(
+        map,
+        at,
+        "a histogram",
+        HISTOGRAM_KEYS,
+        &["uhi_schema", "axes", "storage"],
+    )?;
     let schema = &map["uhi_schema"];
     match integral(schema) {
         Some(1) => {}
         Some(n) if n > 1 => {
-            return Err(Error::Unsupported(format!("{}: uhi_schema {n} (this crate reads uhi_schema 1)", join(at, "uhi_schema"))));
+            return Err(Error::Unsupported(format!(
+                "{}: uhi_schema {n} (this crate reads uhi_schema 1)",
+                join(at, "uhi_schema")
+            )));
         }
-        _ => return Err(invalid(join(at, "uhi_schema"), format!("uhi_schema is 1, not {schema}"))),
+        _ => {
+            return Err(invalid(
+                join(at, "uhi_schema"),
+                format!("uhi_schema is 1, not {schema}"),
+            ))
+        }
     }
-    let mut h = Histogram { axes: vec![], storage: Storage::Empty(StorageType::Int), metadata: Metadata::new(), writer_info: WriterInfo::new() };
+    let mut h = Histogram {
+        axes: vec![],
+        storage: Storage::Empty(StorageType::Int),
+        metadata: Metadata::new(),
+        writer_info: WriterInfo::new(),
+    };
     if let Some(v) = map.get("metadata") {
         h.metadata = metadata(v, &join(at, "metadata"))?;
     }
@@ -264,14 +569,26 @@ pub(crate) fn histogram(v: &mut Node, at: &str, arrays: &mut dyn Arrays, budget:
         h.writer_info = writer_info(v, &join(at, "writer_info"))?;
     }
     let axes_at = join(at, "axes");
-    let n = map["axes"].list_len().ok_or_else(|| invalid(&axes_at, format!("a list of axes expected, not {}", kind(&map["axes"]))))?;
+    let n = map["axes"].list_len().ok_or_else(|| {
+        invalid(
+            &axes_at,
+            format!("a list of axes expected, not {}", kind(&map["axes"])),
+        )
+    })?;
     if n > MAX_AXES {
         return Err(invalid(&axes_at, format!("{n} axes (at most {MAX_AXES})")));
     }
     if let Node::Array(a) = &map["axes"] {
         if n > 0 {
-            let what = if a.shape.len() > 1 { "a list" } else { "a number" };
-            return Err(invalid(format!("{axes_at}[0]"), format!("an object expected, not {what}")));
+            let what = if a.shape.len() > 1 {
+                "a list"
+            } else {
+                "a number"
+            };
+            return Err(invalid(
+                format!("{axes_at}[0]"),
+                format!("an object expected, not {what}"),
+            ));
         }
     }
     let mut axes_list = match map.get_mut("axes") {
@@ -287,7 +604,9 @@ pub(crate) fn histogram(v: &mut Node, at: &str, arrays: &mut dyn Arrays, budget:
     if cell_count(&h.axes, true).is_none() {
         return Err(too_many(&axes_at, &h.axes));
     }
-    let storage_node = map.get_mut("storage").expect("checked: a histogram has a storage");
+    let storage_node = map
+        .get_mut("storage")
+        .expect("checked: a histogram has a storage");
     h.storage = storage(storage_node, &join(at, "storage"), &h.axes, arrays, budget)?;
     h.validate().map_err(|e| prefixed(e, at))?;
     Ok(h)
@@ -295,10 +614,18 @@ pub(crate) fn histogram(v: &mut Node, at: &str, arrays: &mut dyn Arrays, budget:
 
 fn axis(v: &mut Node, at: &str, arrays: &mut dyn Arrays) -> Result<Axis> {
     let map = object_mut(v, at)?;
-    let Some(t) = map.get("type") else { return Err(invalid(at, "an axis needs the key \"type\"")) };
-    let t = t.as_str().ok_or_else(|| invalid(join(at, "type"), format!("a string expected, not {}", kind(t))))?;
+    let Some(t) = map.get("type") else {
+        return Err(invalid(at, "an axis needs the key \"type\""));
+    };
+    let t = t.as_str().ok_or_else(|| {
+        invalid(
+            join(at, "type"),
+            format!("a string expected, not {}", kind(t)),
+        )
+    })?;
     let common = ["type", "metadata", "writer_info"];
-    let keys = |own: &[&'static str]| -> Vec<&'static str> { common.iter().chain(own).copied().collect() };
+    let keys =
+        |own: &[&'static str]| -> Vec<&'static str> { common.iter().chain(own).copied().collect() };
     let what = format!("a {t} axis");
     let kind = match t {
         "regular" => {
@@ -321,7 +648,7 @@ fn axis(v: &mut Node, at: &str, arrays: &mut dyn Arrays) -> Result<Axis> {
             let own = ["edges", "underflow", "overflow", "circular"];
             check_keys(map, at, &what, &keys(&own), &own)?;
             let edges_at = join(at, "edges");
-            let edges = array(map.get_mut("edges").expect("checked"), &edges_at, arrays)?;
+            let (edges, _) = array(map.get_mut("edges").expect("checked"), &edges_at, arrays)?;
             if edges.shape.len() != 1 {
                 return Err(invalid(&edges_at, format!("a list of edges expected, not an array of shape {:?}", edges.shape)));
             }
@@ -391,10 +718,23 @@ fn axis(v: &mut Node, at: &str, arrays: &mut dyn Arrays) -> Result<Axis> {
     Ok(axis)
 }
 
-fn storage(v: &mut Node, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budget: &mut Budget) -> Result<Storage> {
+fn storage(
+    v: &mut Node,
+    at: &str,
+    axes: &[Axis],
+    arrays: &mut dyn Arrays,
+    budget: &mut Budget,
+) -> Result<Storage> {
     let map = object_mut(v, at)?;
-    let Some(t) = map.get("type") else { return Err(invalid(at, "a storage needs the key \"type\"")) };
-    let name = t.as_str().ok_or_else(|| invalid(join(at, "type"), format!("a string expected, not {}", kind(t))))?;
+    let Some(t) = map.get("type") else {
+        return Err(invalid(at, "a storage needs the key \"type\""));
+    };
+    let name = t.as_str().ok_or_else(|| {
+        invalid(
+            join(at, "type"),
+            format!("a string expected, not {}", kind(t)),
+        )
+    })?;
     let storage_type = StorageType::from_name(name).ok_or_else(|| {
         invalid(join(at, "type"), format!("unknown storage type {name:?} (the types are int, double, weighted, mean, weighted_mean)"))
     })?;
@@ -422,24 +762,57 @@ fn storage(v: &mut Node, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budge
     if !sparse {
         for key in keys {
             let key_at = join(at, key);
-            let a = array(map.get_mut(*key).expect("checked"), &key_at, arrays)?;
-            let fits = if axes.is_empty() { a.shape.is_empty() || a.shape == [1] } else { a.shape == shape };
+            let (a, inline) = array(map.get_mut(*key).expect("checked"), &key_at, arrays)?;
+            let fits = if axes.is_empty() {
+                a.shape.is_empty() || a.shape == [1]
+            } else if a.shape == shape {
+                true
+            } else if inline {
+                // Inline JSON arrays stop at the first zero-length dimension: `[0, 5]` serializes as `[]` (`[0]`),
+                // `[2, 0, 5]` as `[[], []]` (`[2, 0]`). External `.npy` arrays keep their full shape.
+                shape
+                    .iter()
+                    .position(|&d| d == 0)
+                    .is_some_and(|z| a.shape == shape[..=z])
+            } else {
+                arrays.flat_arrays() && a.shape == [cells]
+            };
             if !fits {
                 return Err(invalid(
                     &key_at,
-                    format!("an array of shape {:?} for axes of lengths {shape:?} (flow bins included)", a.shape),
+                    format!(
+                        "an array of shape {:?} for axes of lengths {shape:?} (flow bins included)",
+                        a.shape
+                    ),
                 ));
             }
             data.push((key_at, a));
         }
     } else {
         if axes.is_empty() {
-            return Err(invalid(join(at, "index"), "a histogram without axes is always dense (no index)"));
+            return Err(invalid(
+                join(at, "index"),
+                "a histogram without axes is always dense (no index)",
+            ));
         }
         let index_at = join(at, "index");
-        let index = array(map.get_mut("index").expect("checked"), &index_at, arrays)?;
+        let (mut index, inline) = array(map.get_mut("index").expect("checked"), &index_at, arrays)?;
+        if !inline
+            && arrays.flat_arrays()
+            && index.shape.len() == 1
+            && index.shape[0] % axes.len() == 0
+        {
+            index.shape = vec![axes.len(), index.shape[0] / axes.len()];
+        }
         if index.shape.len() != 2 || index.shape[0] != axes.len() {
-            return Err(invalid(&index_at, format!("an index of shape {:?}, not (axes = {}, filled cells)", index.shape, axes.len())));
+            return Err(invalid(
+                &index_at,
+                format!(
+                    "an index of shape {:?}, not (axes = {}, filled cells)",
+                    index.shape,
+                    axes.len()
+                ),
+            ));
         }
         let filled = index.shape[1];
         let index = index.into_i64(&index_at)?;
@@ -455,7 +828,10 @@ fn storage(v: &mut Node, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budge
                 position = position * extent + i as usize;
             }
             if !seen.insert(position) {
-                return Err(invalid(&index_at, format!("filled cell {j} repeats an earlier one")));
+                return Err(invalid(
+                    &index_at,
+                    format!("filled cell {j} repeats an earlier one"),
+                ));
             }
             positions.push(position);
         }
@@ -470,26 +846,46 @@ fn storage(v: &mut Node, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budge
         budget.sparse_numbers -= numbers;
         for key in keys {
             let key_at = join(at, key);
-            let a = array(map.get_mut(*key).expect("checked"), &key_at, arrays)?;
+            let (a, _) = array(map.get_mut(*key).expect("checked"), &key_at, arrays)?;
             if a.shape != [filled] {
-                return Err(invalid(&key_at, format!("an array of shape {:?} for the {filled} filled cells of the index", a.shape)));
+                return Err(invalid(
+                    &key_at,
+                    format!(
+                        "an array of shape {:?} for the {filled} filled cells of the index",
+                        a.shape
+                    ),
+                ));
             }
-            // boost-histogram's empty weighted_mean cells have NaN variances (uhi.io.from_sparse fills them so).
-            let empty = if storage_type == StorageType::WeightedMean && *key == "variances" { f64::NAN } else { 0.0 };
-            let numbers = match a.numbers {
-                Numbers::Int(v) if storage_type == StorageType::Int => {
-                    let mut dense = vec![0i64; cells];
-                    positions.iter().zip(v).for_each(|(&p, x)| dense[p] = x);
-                    Numbers::Int(dense)
-                }
-                numbers => {
-                    let values = Array { shape: a.shape, numbers }.into_f64();
-                    let mut dense = vec![empty; cells];
-                    positions.iter().zip(values).for_each(|(&p, x)| dense[p] = x);
-                    Numbers::Float(dense)
-                }
+            let numbers = if storage_type == StorageType::Int {
+                let values = a.into_i64(&key_at)?;
+                let mut dense = vec![0i64; cells];
+                positions
+                    .iter()
+                    .zip(values)
+                    .for_each(|(&p, x)| dense[p] = x);
+                Numbers::Int(dense)
+            } else {
+                // boost-histogram's empty weighted_mean cells have NaN variances (uhi.io.from_sparse fills them so).
+                let empty = if storage_type == StorageType::WeightedMean && *key == "variances" {
+                    f64::NAN
+                } else {
+                    0.0
+                };
+                let values = a.into_f64();
+                let mut dense = vec![empty; cells];
+                positions
+                    .iter()
+                    .zip(values)
+                    .for_each(|(&p, x)| dense[p] = x);
+                Numbers::Float(dense)
             };
-            data.push((key_at, Array { shape: shape.clone(), numbers }));
+            data.push((
+                key_at,
+                Array {
+                    shape: shape.clone(),
+                    numbers,
+                },
+            ));
         }
     }
     // `data` holds one array per key, in the order of `keys`.
@@ -506,20 +902,36 @@ fn storage(v: &mut Node, at: &str, axes: &[Axis], arrays: &mut dyn Arrays, budge
     Ok(match storage_type {
         StorageType::Int => Storage::Int { values: ints },
         StorageType::Double => Storage::Double { values: next() },
-        StorageType::Weighted => Storage::Weighted { values: next(), variances: next() },
-        StorageType::Mean => Storage::Mean { counts: next(), values: next(), variances: next() },
-        StorageType::WeightedMean => Storage::WeightedMean { sum_of_weights: next(), sum_of_weights_squared: next(), values: next(), variances: next() },
+        StorageType::Weighted => Storage::Weighted {
+            values: next(),
+            variances: next(),
+        },
+        StorageType::Mean => Storage::Mean {
+            counts: next(),
+            values: next(),
+            variances: next(),
+        },
+        StorageType::WeightedMean => Storage::WeightedMean {
+            sum_of_weights: next(),
+            sum_of_weights_squared: next(),
+            values: next(),
+            variances: next(),
+        },
     })
 }
 
-/// A data array: nested lists, a single number (a histogram without axes), or the path of a zip entry. The
-/// numbers are moved out of the tree.
-fn array(v: &mut Node, at: &str, arrays: &mut dyn Arrays) -> Result<Array> {
+/// A data array: nested lists, a single number (a histogram without axes), or the path of a zip/RNTuple entry.
+/// Returns `(array, inline)` where `inline` is true for inline JSON arrays and false for external arrays.
+/// The numbers are moved out of the tree.
+fn array(v: &mut Node, at: &str, arrays: &mut dyn Arrays) -> Result<(Array, bool)> {
     match v {
-        Node::Int(i) => Ok(Array { shape: vec![], numbers: Numbers::Int(vec![*i]) }),
-        Node::Float(x) => Ok(Array { shape: vec![], numbers: Numbers::Float(vec![*x]) }),
-        Node::Str(path) => arrays.load(path, at),
-        Node::Array(a) => Ok(Array { shape: std::mem::take(&mut a.shape), numbers: std::mem::replace(&mut a.numbers, Numbers::Int(vec![])) }),
+        Node::Int(i) => Ok((Array { shape: vec![], numbers: Numbers::Int(vec![*i]) }, true)),
+        Node::Float(x) => Ok((Array { shape: vec![], numbers: Numbers::Float(vec![*x]) }, true)),
+        Node::Str(path) => Ok((arrays.load(path, at)?, false)),
+        Node::Array(a) => Ok((
+            Array { shape: std::mem::take(&mut a.shape), numbers: std::mem::replace(&mut a.numbers, Numbers::Int(vec![])) },
+            true,
+        )),
         Node::List(_) => Err(not_rectangular(v, at)),
         other => Err(invalid(at, format!("an array of numbers expected (nested lists, a number, or a path in a zip file), not {}", kind(other)))),
     }
@@ -552,18 +964,27 @@ fn misfit(v: &Node, shape: &[usize], depth: usize) -> Option<String> {
     if depth == shape.len() {
         return match v {
             Node::Int(_) | Node::Float(_) => None,
-            other => Some(format!("{} in a list of numbers of shape {shape:?}", kind(other))),
+            other => Some(format!(
+                "{} in a list of numbers of shape {shape:?}",
+                kind(other)
+            )),
         };
     }
     match v {
-        Node::List(list) if list.len() == shape[depth] => list.iter().find_map(|x| misfit(x, shape, depth + 1)),
+        Node::List(list) if list.len() == shape[depth] => {
+            list.iter().find_map(|x| misfit(x, shape, depth + 1))
+        }
         Node::List(list) => rectangular(depth, format!("a list of {}", list.len())),
         Node::Array(a) => {
             let rest = &shape[depth..];
             match a.shape.iter().zip(rest).position(|(s, r)| s != r) {
                 Some(k) => rectangular(depth + k, format!("a list of {}", a.shape[k])),
-                None if a.shape.len() < rest.len() => rectangular(depth + a.shape.len(), "a number".into()),
-                None if a.shape.len() > rest.len() => Some(format!("a list in a list of numbers of shape {shape:?}")),
+                None if a.shape.len() < rest.len() => {
+                    rectangular(depth + a.shape.len(), "a number".into())
+                }
+                None if a.shape.len() > rest.len() => {
+                    Some(format!("a list in a list of numbers of shape {shape:?}"))
+                }
                 None => None,
             }
         }
@@ -574,27 +995,85 @@ fn misfit(v: &Node, shape: &[usize], depth: usize) -> Option<String> {
 // ---------------------------------------------------------------------------------------------------------------
 // Writing
 
-/// Where the arrays go: inline, or into `.npy` entries of a zip file named as `uhi.io.zip.write` names them
-/// (`{name}_storage_{key}.npy`, `{name}_axis_{i}_{key}.npy`), the JSON holding their paths.
-pub(crate) enum Sink<'a> {
-    Inline,
-    Zip { name: &'a str, entries: &'a mut Vec<(String, Vec<u8>)> },
+/// Where array payloads are written during JSON serialization (inline, zip `.npy` entries, or RNTuple fields).
+pub(crate) trait ArraySink {
+    fn storage_array(&mut self, out: &mut String, key: &str, shape: &[usize], array: ArrayRef<'_>);
+    fn axis_array(
+        &mut self,
+        out: &mut String,
+        axis_index: usize,
+        key: &str,
+        shape: &[usize],
+        array: ArrayRef<'_>,
+    );
 }
 
-impl Sink<'_> {
-    fn array(&mut self, out: &mut String, shape: &[usize], array: ArrayRef<'_>, entry: impl FnOnce(&str) -> String) {
-        match self {
-            Sink::Inline => push_nested(out, shape, array),
-            Sink::Zip { name, entries } => {
-                let path = entry(name);
-                push_string(out, &path);
-                entries.push((path, npy::write(shape, array)));
-            }
-        }
+struct InlineSink;
+
+impl ArraySink for InlineSink {
+    fn storage_array(
+        &mut self,
+        out: &mut String,
+        _key: &str,
+        shape: &[usize],
+        array: ArrayRef<'_>,
+    ) {
+        push_nested(out, shape, array);
+    }
+
+    fn axis_array(
+        &mut self,
+        out: &mut String,
+        _axis_index: usize,
+        _key: &str,
+        shape: &[usize],
+        array: ArrayRef<'_>,
+    ) {
+        push_nested(out, shape, array);
     }
 }
 
-pub(crate) fn write_histogram(out: &mut String, h: &Histogram, sink: &mut Sink<'_>) {
+/// Cell positions kept by `uhi.io.to_sparse`: any cell whose arrays differ from the empty sentinel (`0` / `0.0`,
+/// or `NaN` for `weighted_mean.variances`).
+fn sparse_positions(storage: &Storage, cells: usize) -> Vec<usize> {
+    match storage {
+        Storage::Empty(_) => vec![],
+        Storage::Int { values } => (0..cells).filter(|&c| values[c] != 0).collect(),
+        Storage::Double { values } => (0..cells).filter(|&c| values[c] != 0.0).collect(),
+        Storage::Weighted { values, variances } => (0..cells)
+            .filter(|&c| values[c] != 0.0 || variances[c] != 0.0)
+            .collect(),
+        Storage::Mean {
+            counts,
+            values,
+            variances,
+        } => (0..cells)
+            .filter(|&c| counts[c] != 0.0 || values[c] != 0.0 || variances[c] != 0.0)
+            .collect(),
+        Storage::WeightedMean {
+            sum_of_weights,
+            sum_of_weights_squared,
+            values,
+            variances,
+        } => (0..cells)
+            .filter(|&c| {
+                sum_of_weights[c] != 0.0
+                    || sum_of_weights_squared[c] != 0.0
+                    || values[c] != 0.0
+                    || !variances[c].is_nan()
+            })
+            .collect(),
+    }
+}
+
+/// Writes compact JSON for `h` using `sink` for array payloads; when `sparse` is true, applies UHI 1.2.1
+/// `to_sparse` semantics (keeping scalar and empty histograms unchanged).
+pub(crate) fn write_histogram_sink(
+    out: &mut String,
+    h: &Histogram,
+    sink: &mut dyn ArraySink,
+    sparse: bool,
+) {
     out.push_str("{\"uhi_schema\":1");
     push_maps(out, &h.metadata, &h.writer_info);
     out.push_str(",\"axes\":[");
@@ -605,28 +1084,47 @@ pub(crate) fn write_histogram(out: &mut String, h: &Histogram, sink: &mut Sink<'
         out.push_str("{\"type\":");
         push_string(out, axis.type_name());
         let flags = |out: &mut String, underflow: bool, overflow: bool, circular: bool| {
-            out.push_str(&format!(",\"underflow\":{underflow},\"overflow\":{overflow},\"circular\":{circular}"));
+            let _ = write!(
+                out,
+                ",\"underflow\":{underflow},\"overflow\":{overflow},\"circular\":{circular}"
+            );
         };
         match &axis.kind {
-            AxisKind::Regular { bins, lower, upper, underflow, overflow, circular } => {
+            AxisKind::Regular {
+                bins,
+                lower,
+                upper,
+                underflow,
+                overflow,
+                circular,
+            } => {
                 // boost-histogram passes the bounds of its Integer axis to `axis.Integer`, which takes ints only.
                 let bounds = axis.integer_bounds();
                 out.push_str(",\"lower\":");
                 match bounds {
-                    Some((l, _)) => out.push_str(&l.to_string()),
+                    Some((l, _)) => {
+                        let _ = write!(out, "{l}");
+                    }
                     None => push_f64(out, *lower),
                 }
                 out.push_str(",\"upper\":");
                 match bounds {
-                    Some((_, u)) => out.push_str(&u.to_string()),
+                    Some((_, u)) => {
+                        let _ = write!(out, "{u}");
+                    }
                     None => push_f64(out, *upper),
                 }
-                out.push_str(&format!(",\"bins\":{bins}"));
+                let _ = write!(out, ",\"bins\":{bins}");
                 flags(out, *underflow, *overflow, *circular);
             }
-            AxisKind::Variable { edges, underflow, overflow, circular } => {
+            AxisKind::Variable {
+                edges,
+                underflow,
+                overflow,
+                circular,
+            } => {
                 out.push_str(",\"edges\":");
-                sink.array(out, &[edges.len()], ArrayRef::Float(edges), |name| format!("{name}_axis_{i}_edges.npy"));
+                sink.axis_array(out, i, "edges", &[edges.len()], ArrayRef::Float(edges));
                 flags(out, *underflow, *overflow, *circular);
             }
             AxisKind::CategoryStr { categories, flow } => {
@@ -637,11 +1135,17 @@ pub(crate) fn write_histogram(out: &mut String, h: &Histogram, sink: &mut Sink<'
                     }
                     push_string(out, c);
                 }
-                out.push_str(&format!("],\"flow\":{flow}"));
+                let _ = write!(out, "],\"flow\":{flow}");
             }
             AxisKind::CategoryInt { categories, flow } => {
-                let list: Vec<String> = categories.iter().map(i64::to_string).collect();
-                out.push_str(&format!(",\"categories\":[{}],\"flow\":{flow}", list.join(",")));
+                out.push_str(",\"categories\":[");
+                for (k, c) in categories.iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{c}");
+                }
+                let _ = write!(out, "],\"flow\":{flow}");
             }
             AxisKind::Boolean => {}
         }
@@ -651,11 +1155,44 @@ pub(crate) fn write_histogram(out: &mut String, h: &Histogram, sink: &mut Sink<'
     out.push_str("],\"storage\":{\"type\":");
     push_string(out, h.storage.storage_type().name());
     let shape = h.shape(true);
-    for (key, array) in h.storage.arrays() {
-        out.push(',');
-        push_string(out, key);
-        out.push(':');
-        sink.array(out, &shape, array, |name| format!("{name}_storage_{key}.npy"));
+    if sparse && !h.axes.is_empty() && !matches!(h.storage, Storage::Empty(_)) {
+        let cells = h.cells(true);
+        let positions = sparse_positions(&h.storage, cells);
+        let ndim = shape.len();
+        let filled = positions.len();
+        let mut index = vec![0i64; ndim * filled];
+        for (j, &pos) in positions.iter().enumerate() {
+            let mut rem = pos;
+            for d in (0..ndim).rev() {
+                let extent = shape[d];
+                index[d * filled + j] = (rem % extent) as i64;
+                rem /= extent;
+            }
+        }
+        out.push_str(",\"index\":");
+        sink.storage_array(out, "index", &[ndim, filled], ArrayRef::Int(&index));
+        for (key, array) in h.storage.arrays() {
+            out.push(',');
+            push_string(out, key);
+            out.push(':');
+            match array {
+                ArrayRef::Int(v) => {
+                    let vals: Vec<i64> = positions.iter().map(|&p| v[p]).collect();
+                    sink.storage_array(out, key, &[filled], ArrayRef::Int(&vals));
+                }
+                ArrayRef::Float(v) => {
+                    let vals: Vec<f64> = positions.iter().map(|&p| v[p]).collect();
+                    sink.storage_array(out, key, &[filled], ArrayRef::Float(&vals));
+                }
+            }
+        }
+    } else {
+        for (key, array) in h.storage.arrays() {
+            out.push(',');
+            push_string(out, key);
+            out.push(':');
+            sink.storage_array(out, key, &shape, array);
+        }
     }
     out.push_str("}}");
 }
@@ -690,7 +1227,9 @@ fn push_metadata(out: &mut String, metadata: &Metadata) {
         out.push(':');
         match value {
             MetadataValue::String(s) => push_string(out, s),
-            MetadataValue::Integer(i) => out.push_str(&i.to_string()),
+            MetadataValue::Integer(i) => {
+                let _ = write!(out, "{i}");
+            }
             MetadataValue::Float(x) => push_f64(out, *x),
             MetadataValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         }
@@ -716,7 +1255,9 @@ fn push_nested(out: &mut String, shape: &[usize], array: ArrayRef<'_>) {
         out.push(']');
     }
     match array {
-        ArrayRef::Int(v) => level(out, shape, 0, &|out, k| out.push_str(&v[k].to_string())),
+        ArrayRef::Int(v) => level(out, shape, 0, &|out, k| {
+            let _ = write!(out, "{}", v[k]);
+        }),
         ArrayRef::Float(v) => level(out, shape, 0, &|out, k| push_f64(out, v[k])),
     }
 }
@@ -730,12 +1271,12 @@ fn push_f64(out: &mut String, x: f64) {
         out.push_str(if x > 0.0 { "Infinity" } else { "-Infinity" });
     } else {
         // Debug formatting is the shortest round trip, and always marks a float (`1.0`, `1e20`).
-        out.push_str(&format!("{x:?}"));
+        let _ = write!(out, "{x:?}");
     }
 }
 
 /// A JSON string literal.
-fn push_string(out: &mut String, s: &str) {
+pub(crate) fn push_string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -744,9 +1285,338 @@ fn push_string(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
     out.push('"');
+}
+
+/// Formats compact JSON produced by this module with 2-space indentation, keeping `NaN`/`Infinity`/`-Infinity`,
+/// strings, and numbers verbatim.
+fn prettify(compact: &str) -> String {
+    let bytes = compact.as_bytes();
+    let mut out = String::with_capacity(compact.len() + compact.len() / 2);
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let indent = |out: &mut String, depth: usize| {
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
+    };
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&compact[start..i]);
+            }
+            b'{' => {
+                if bytes.get(i + 1) == Some(&b'}') {
+                    out.push_str("{}");
+                    i += 2;
+                } else {
+                    depth += 1;
+                    out.push_str("{\n");
+                    indent(&mut out, depth);
+                    i += 1;
+                }
+            }
+            b'[' => {
+                if bytes.get(i + 1) == Some(&b']') {
+                    out.push_str("[]");
+                    i += 2;
+                } else {
+                    depth += 1;
+                    out.push_str("[\n");
+                    indent(&mut out, depth);
+                    i += 1;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                out.push('\n');
+                indent(&mut out, depth);
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+            b',' => {
+                out.push_str(",\n");
+                indent(&mut out, depth);
+                i += 1;
+            }
+            b':' => {
+                out.push_str(": ");
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && !matches!(bytes[i], b'"' | b'{' | b'}' | b'[' | b']' | b',' | b':')
+                {
+                    i += 1;
+                }
+                out.push_str(&compact[start..i]);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlatStore {
+        flat: bool,
+        arrays: BTreeMap<String, Array>,
+    }
+
+    impl Arrays for FlatStore {
+        fn load(&mut self, path: &str, at: &str) -> Result<Array> {
+            self.arrays
+                .get(path)
+                .cloned()
+                .ok_or_else(|| invalid(at, format!("missing {path:?}")))
+        }
+
+        fn flat_arrays(&self) -> bool {
+            self.flat
+        }
+    }
+
+    struct CaptureSink {
+        arrays: BTreeMap<String, Array>,
+        flat: bool,
+    }
+
+    impl CaptureSink {
+        fn record(&mut self, field: String, shape: &[usize], array: ArrayRef<'_>) {
+            let stored_shape = if self.flat {
+                vec![array.len()]
+            } else {
+                shape.to_vec()
+            };
+            let numbers = match array {
+                ArrayRef::Int(v) => Numbers::Int(v.to_vec()),
+                ArrayRef::Float(v) => Numbers::Float(v.to_vec()),
+            };
+            self.arrays.insert(
+                field,
+                Array {
+                    shape: stored_shape,
+                    numbers,
+                },
+            );
+        }
+    }
+
+    impl ArraySink for CaptureSink {
+        fn storage_array(
+            &mut self,
+            out: &mut String,
+            key: &str,
+            shape: &[usize],
+            array: ArrayRef<'_>,
+        ) {
+            push_string(out, key);
+            self.record(key.to_string(), shape, array);
+        }
+
+        fn axis_array(
+            &mut self,
+            out: &mut String,
+            axis_index: usize,
+            key: &str,
+            shape: &[usize],
+            array: ArrayRef<'_>,
+        ) {
+            let field = format!("axis_{axis_index}_{key}");
+            push_string(out, &field);
+            self.record(field, shape, array);
+        }
+    }
+
+    #[test]
+    fn flat_arrays_sink_and_reader_round_trip_dense_sparse_scalar_and_zero_extent() {
+        let h_dense = Histogram::new(
+            vec![Axis::variable([0.0, 1.0, 3.0]), Axis::boolean()],
+            Storage::Weighted {
+                values: vec![0.0, 1.5, 0.0, 2.5, 0.0, 0.0, 3.5, 0.0],
+                variances: vec![0.0, 0.25, 0.0, 0.5, 0.0, 0.0, 0.75, 0.0],
+            },
+        )
+        .unwrap();
+        let h_scalar = Histogram::new(vec![], Storage::Int { values: vec![42] }).unwrap();
+        let h_zero = Histogram::new(
+            vec![
+                Axis::new(AxisKind::CategoryStr {
+                    categories: vec![],
+                    flow: false,
+                }),
+                Axis::regular(3, 0.0, 1.0),
+            ],
+            Storage::Double { values: vec![] },
+        )
+        .unwrap();
+        let h_empty_sparse = Histogram::zeros(
+            vec![Axis::regular(2, 0.0, 1.0), Axis::boolean()],
+            StorageType::Int,
+        )
+        .unwrap();
+
+        for (h, sparse) in [
+            (&h_dense, false),
+            (&h_dense, true),
+            (&h_scalar, false),
+            (&h_scalar, true),
+            (&h_zero, false),
+            (&h_zero, true),
+            (&h_empty_sparse, true),
+        ] {
+            let mut sink = CaptureSink {
+                arrays: BTreeMap::new(),
+                flat: true,
+            };
+            let mut text = String::new();
+            write_histogram_sink(&mut text, h, &mut sink, sparse);
+            let mut node = parse(&text).unwrap();
+            let mut store = FlatStore {
+                flat: true,
+                arrays: sink.arrays,
+            };
+            let back = histogram(&mut node, "", &mut store, &mut Budget::new()).unwrap();
+            assert_eq!(&back, h, "sparse={sparse} text={text}");
+        }
+    }
+
+    #[test]
+    fn flat_arrays_does_not_flatten_inline_json_and_rejects_bad_lengths() {
+        // Inline 1D array for 2D axes is rejected even when arrays.flat_arrays() is true.
+        let mut node = parse(
+            r#"{"uhi_schema":1,"axes":[{"type":"boolean"},{"type":"boolean"}],"storage":{"type":"double","values":[1,2,3,4]}}"#,
+        )
+        .unwrap();
+        let mut store = FlatStore {
+            flat: true,
+            arrays: BTreeMap::new(),
+        };
+        let err = histogram(&mut node, "", &mut store, &mut Budget::new())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "storage.values: an array of shape [4] for axes of lengths [2, 2] (flow bins included)"
+        );
+
+        // External non-flat store rejects flattened [4] for [2, 2].
+        let mut arrays = BTreeMap::new();
+        arrays.insert(
+            "values".into(),
+            Array {
+                shape: vec![4],
+                numbers: Numbers::Float(vec![1.0, 2.0, 3.0, 4.0]),
+            },
+        );
+        let mut node = parse(
+            r#"{"uhi_schema":1,"axes":[{"type":"boolean"},{"type":"boolean"}],"storage":{"type":"double","values":"values"}}"#,
+        )
+        .unwrap();
+        let mut store = FlatStore {
+            flat: false,
+            arrays: arrays.clone(),
+        };
+        let err = histogram(&mut node, "", &mut store, &mut Budget::new())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "storage.values: an array of shape [4] for axes of lengths [2, 2] (flow bins included)"
+        );
+
+        // External flat store accepts [4] for [2, 2], rejects wrong length [3].
+        let mut node = parse(
+            r#"{"uhi_schema":1,"axes":[{"type":"boolean"},{"type":"boolean"}],"storage":{"type":"double","values":"values"}}"#,
+        )
+        .unwrap();
+        let mut store = FlatStore { flat: true, arrays };
+        let h = histogram(&mut node, "", &mut store, &mut Budget::new()).unwrap();
+        assert_eq!(
+            h.storage,
+            Storage::Double {
+                values: vec![1.0, 2.0, 3.0, 4.0]
+            }
+        );
+
+        // Flat sparse index whose length is not a multiple of axes.len() is rejected cleanly.
+        let mut bad_idx = BTreeMap::new();
+        bad_idx.insert(
+            "index".into(),
+            Array {
+                shape: vec![3],
+                numbers: Numbers::Int(vec![0, 1, 0]),
+            },
+        );
+        bad_idx.insert(
+            "values".into(),
+            Array {
+                shape: vec![1],
+                numbers: Numbers::Int(vec![5]),
+            },
+        );
+        let mut node = parse(
+            r#"{"uhi_schema":1,"axes":[{"type":"boolean"},{"type":"boolean"}],"storage":{"type":"int","index":"index","values":"values"}}"#,
+        )
+        .unwrap();
+        let mut store = FlatStore {
+            flat: true,
+            arrays: bad_idx,
+        };
+        let err = histogram(&mut node, "", &mut store, &mut Budget::new())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "storage.index: an index of shape [3], not (axes = 2, filled cells)"
+        );
+
+        // Non-flat external store rejects [0] for [0, 5] (strict on external .npy shapes).
+        let mut zero_arr = BTreeMap::new();
+        zero_arr.insert(
+            "values".into(),
+            Array {
+                shape: vec![0],
+                numbers: Numbers::Float(vec![]),
+            },
+        );
+        let mut node = parse(
+            r#"{"uhi_schema":1,"axes":[{"type":"category_str","categories":[],"flow":false},{"type":"boolean"}],"storage":{"type":"double","values":"values"}}"#,
+        )
+        .unwrap();
+        let mut store = FlatStore {
+            flat: false,
+            arrays: zero_arr,
+        };
+        let err = histogram(&mut node, "", &mut store, &mut Budget::new())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "storage.values: an array of shape [0] for axes of lengths [0, 2] (flow bins included)"
+        );
+    }
 }

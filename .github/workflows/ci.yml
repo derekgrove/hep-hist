@@ -1,0 +1,72 @@
+# Continuous integration for `hep-hist`:
+#   - Pure-Rust tests (with and without `root`), doctests, clippy, rustfmt, rustdoc
+#   - MSRV (Rust 1.87) check & library tests
+#   - Live cross-tool oracle suite against official CERN ROOT 6.38, uhi 1.2+, boost-histogram, hist, and uproot
+name: ci
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST: "1.91"
+  MSRV: "1.87"
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install $RUST --profile minimal --component clippy,rustfmt && rustup default $RUST
+      - run: cargo fmt --check
+      - run: cargo test --all-targets --locked
+      - run: cargo test --all-targets --all-features --locked
+      - run: cargo test --doc --all-features --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
+      - run: cargo build --release --examples --all-features --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oracle-examples
+          retention-days: 1
+          path: |
+            target/release/examples/uhi_vectors
+            target/release/examples/uhi_interop
+            target/release/examples/root_to_uhi
+            target/release/examples/uhi_to_root
+
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install $MSRV --profile minimal && rustup default $MSRV
+      - run: cargo check --all-targets --locked
+      - run: cargo check --all-targets --all-features --locked
+      - run: cargo test --lib --all-features --locked
+
+  oracle:
+    needs: [rust]
+    runs-on: ubuntu-24.04
+    container:
+      image: rootproject/root:6.38.00-ubuntu25.10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: oracle-examples, path: target/release/examples }
+      - run: chmod +x target/release/examples/* tests/vectors/verify_all.sh
+      - run: |
+          if ! python3 -m pip --version >/dev/null 2>&1; then
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip
+          fi
+          python3 -m pip install --break-system-packages --quiet "uhi[schema]>=1.2.1" "boost-histogram>=1.8.1" "hist>=2.12.1" "uproot>=5.7.7" awkward numpy
+      - run: ./tests/vectors/verify_all.sh --skip-cargo --prebuilt target/release/examples --require-oracles
