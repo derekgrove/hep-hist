@@ -35,7 +35,7 @@ pub struct Histogram {
 
 impl Histogram {
     /// A histogram of these axes and this storage, checked with `validate`, with `writer_info` naming this crate
-    /// and its version (`{"hep-hist": {"version": "0.2.0"}}`), as the specification asks of a library that
+    /// and its version (`{"hep-hist": {"version": "0.3.0"}}`), as the specification asks of a library that
     /// creates a histogram.
     pub fn new(axes: Vec<Axis>, storage: Storage) -> Result<Histogram> {
         let mut writer_info = WriterInfo::new();

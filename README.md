@@ -11,7 +11,7 @@ that a Rust program hands histograms to Python and takes them back cleanly. It i
 specifies it (`docs/serialization.md`, `histogram.schema.json`, `histograms.schema.json`, `uhi.io.to_sparse`,
 `uhi.io.ops.add`, and `uhi.io.root` / `uhi.io.uproot`), in its JSON form, its zip form (stored and pure-Rust Deflate),
 and—with the `root` feature—as Format 1.0 `ROOT::RNTuple` objects alongside conversions from and to
-[`hep-root`](https://crates.io/crates/hep-root) 0.7's ROOT histograms and profiles.
+[`hep-root`](https://crates.io/crates/hep-root) 0.8's ROOT histograms and profiles.
 
 A histogram holds its axes (`regular`, `variable`, `category_str`, `category_int`, `boolean`, each with its
 underflow, overflow, circular or flow flags, builders, accessors, coordinate/category bin lookup, and its own
@@ -208,6 +208,6 @@ cargo test --doc --all-features --locked
 
 With local Python (`uhi[schema] >= 1.2.1`, `boost-histogram`, `hist`, `uproot`) and/or CERN ROOT 6.38, `./tests/vectors/verify_all.sh` runs the Rust suite plus every live cross-tool oracle (`uhi_vectors.py`, `verify_interop.py`, `compare_with_uproot.py`, `compare_root_writers.py`, `compare_titles.py`). The same suite runs publicly on every push in [GitHub Actions](https://github.com/derekgrove/hep-hist/actions/workflows/ci.yml) inside an official CERN ROOT 6.38 container alongside Rust 1.87 MSRV checks. See [docs/verification.md](docs/verification.md) and [tests/vectors/README.md](tests/vectors/README.md) for details.
 
-Minimum Rust version: 1.87 (`hep-root` 0.7; `zip` is kept below 7.4, which needs 1.88).
+Minimum Rust version: 1.87 (`hep-root` 0.8; `zip` is kept below 7.4, which needs 1.88).
 
 Source: <https://gitlab.cern.ch/dgrove/hep-hist> (mirror: <https://github.com/derekgrove/hep-hist>). Licensed under the MIT license.

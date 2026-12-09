@@ -1,7 +1,7 @@
 //! UHI histograms in Rust: the Scikit-HEP Unified Histogram Interface serialization (`uhi_schema` 1, as uhi 1.2.1
 //! specifies it), read and written in its JSON form ([`json`]), its zip form ([`zip`]), and—with the `root`
 //! feature—as Format 1.0 `ROOT::RNTuple` objects alongside conversions from and to ROOT's histograms and profiles
-//! ([`hep-root`](https://crates.io/crates/hep-root) 0.7).
+//! ([`hep-root`](https://crates.io/crates/hep-root) 0.8).
 //!
 //! A [`Histogram`] holds [`Axis`] values (regular, variable, string and integer categories, boolean, each with its
 //! flow bins, builders, accessors and bin lookup), a [`Storage`] (int, double, weighted, mean, weighted_mean, or
