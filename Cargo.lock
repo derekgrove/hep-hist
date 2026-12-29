@@ -88,7 +88,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hep-hist"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hep-root",
  "serde",
@@ -99,9 +99,9 @@ dependencies = [
 
 [[package]]
 name = "hep-root"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2916c1b5dc9d51b911a90e2cea4f633f1584ba8b9bb6148b224ad93d33666c77"
+checksum = "449b48425a3e268870fda931a80801c0e760f790e1ce27d1c25efa168a4f5e4e"
 dependencies = [
  "flate2",
  "lz4_flex",

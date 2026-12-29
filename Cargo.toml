@@ -1,6 +1,6 @@
 [package]
 name = "hep-hist"
-version = "0.3.0"
+version = "0.3.1"
 description = "UHI 1.2.1 histograms in pure Rust: JSON, stored/Deflate zip, sparse serialization, merging, and (with hep-root 0.8) ROOT TH1-TH3/TProfile-TProfile3D/THn/THnSparse conversions and Format 1.0 UHI-in-RNTuple I/O"
 keywords = ["histogram", "uhi", "hep", "boost-histogram", "physics"]
 categories = ["science", "parser-implementations", "encoding"]
@@ -26,7 +26,7 @@ serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # Pure-Rust Stored and Deflated zip entries via zlib-rs; zip 7.4 and later need Rust 1.88.
 zip = { version = "~7.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-hep-root = { version = "0.8", optional = true }
+hep-root = { version = "0.8.1", optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
