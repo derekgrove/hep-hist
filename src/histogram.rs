@@ -1,4 +1,4 @@
-//! Core [`Histogram`] type: axes, storage, metadata, writer info, slicing, and merging.
+//! Core [`Histogram`] type: axes, storage, metadata, writer info, slicing, merging, and projection.
 
 use crate::array::{cell_count, row_major, walk};
 use crate::axis::Axis;
@@ -322,6 +322,85 @@ impl Histogram {
         }
         Ok(merged)
     }
+
+    /// Projects the histogram onto the axes listed in `keep` (in the order given), summing over all other axes with
+    /// flow bins included, matching `boost-histogram`'s `project`.
+    ///
+    /// - Passing all axes in a different order transposes the histogram; passing `0..self.axes.len()` copies it.
+    /// - Passing `&[]` sums every cell (including flow bins) into a 0D histogram.
+    /// - Cells are combined using the same rules as [`Histogram::merge`]: `int` sums are checked against overflow, and
+    ///   `mean` / `weighted_mean` profiles use the parallel-variance formulas.
+    /// - [`Storage::Empty`] stays empty; dense storages remain dense (returning zero-initialized dense storage when a
+    ///   dropped axis has zero extent).
+    /// - The histogram's `metadata`, `writer_info`, and the kept axes (including their own metadata) are preserved.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hep_hist::{Axis, Histogram, Storage};
+    ///
+    /// let axes = vec![Axis::boolean(), Axis::category_int([1, 2, 3]).without_flow()];
+    /// let h = Histogram::new(axes, Storage::Int { values: vec![1, 2, 3, 4, 5, 6] })?;
+    /// assert_eq!(h.project(&[1])?.values(true), [5.0, 7.0, 9.0]);
+    /// assert_eq!(h.project(&[1, 0])?.values(true), [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    /// # Ok::<(), hep_hist::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `self` fails [`Histogram::validate`], any axis index in `keep` is out of bounds or
+    /// duplicated, the projected axes exceed [`MAX_CELLS`], or an `int` sum overflows `i64`.
+    pub fn project(&self, keep: &[usize]) -> Result<Histogram> {
+        self.validate()?;
+        let ndim = self.axes.len();
+        let mut seen = [false; MAX_AXES];
+        for &d in keep {
+            if d >= ndim {
+                return Err(invalid(
+                    "axes",
+                    format!("axis {d} out of range for histogram with {ndim} axes"),
+                ));
+            }
+            if seen[d] {
+                return Err(invalid("axes", format!("duplicate axis {d}")));
+            }
+            seen[d] = true;
+        }
+
+        let kept_axes: Vec<Axis> = keep.iter().map(|&d| self.axes[d].clone()).collect();
+        let out_cells = checked_cells("axes", &kept_axes)?;
+
+        let storage = match &self.storage {
+            Storage::Empty(t) => Storage::Empty(*t),
+            dense => {
+                let in_shape = self.shape(true);
+                let in_cells = cell_count(&in_shape);
+                if in_cells == 0 {
+                    Storage::zeros(dense.storage_type(), out_cells)
+                } else {
+                    let out_shape: Vec<usize> = kept_axes.iter().map(Axis::extent).collect();
+                    let out_strides = row_major(&out_shape);
+                    let mut axis_dst_strides = vec![0usize; ndim];
+                    for (&d, &stride) in keep.iter().zip(&out_strides) {
+                        axis_dst_strides[d] = stride;
+                    }
+                    let (shape, dst_strides) = coalesce_projection(&in_shape, &axis_dst_strides);
+                    if in_cells == out_cells {
+                        copy_projected(dense, out_cells, &shape, &dst_strides)
+                    } else {
+                        sum_projected(dense, out_cells, &shape, &dst_strides)?
+                    }
+                }
+            }
+        };
+
+        Ok(Histogram {
+            axes: kept_axes,
+            storage,
+            metadata: self.metadata.clone(),
+            writer_info: self.writer_info.clone(),
+        })
+    }
 }
 
 /// Adds cells of `other` into `sum` in place (same storage type and length, neither [`Storage::Empty`]).
@@ -437,10 +516,45 @@ impl Moments {
             deviations: self.deviations + other.deviations + between,
         }
     }
+
+    fn load(weights: &[f64], means: &[f64], deviations: &[f64], i: usize) -> Moments {
+        Moments {
+            weight: weights[i],
+            mean: means[i],
+            deviations: deviations[i],
+        }
+    }
+
+    fn store(self, weights: &mut [f64], means: &mut [f64], deviations: &mut [f64], i: usize) {
+        weights[i] = self.weight;
+        means[i] = self.mean;
+        deviations[i] = self.deviations;
+    }
 }
 
 // Keep these loops in separate functions; inlining them inside `add_storage`'s match causes LLVM to generate ~2x
 // slower code.
+
+/// Computes the sample variance from a `mean` cell's total count and sum of squared deviations.
+fn mean_variance(count: f64, deviations: f64) -> f64 {
+    if count == 0.0 {
+        0.0
+    } else if count > 1.0 {
+        deviations / (count - 1.0)
+    } else {
+        f64::NAN
+    }
+}
+
+/// Computes the weighted variance from a `weighted_mean` cell's weight sums and sum of squared deviations.
+fn weighted_variance(weights: f64, squares: f64, deviations: f64) -> f64 {
+    let denominator = weighted_denominator(weights, squares);
+    if denominator > 0.0 && denominator.is_finite() {
+        deviations / denominator
+    } else {
+        f64::NAN
+    }
+}
 
 /// Merges counts, means, and variances for `mean` storages in place.
 fn merge_means(
@@ -453,13 +567,7 @@ fn merge_means(
         let cell = cell.merge(other);
         counts[i] = cell.weight;
         means[i] = cell.mean;
-        variances[i] = if cell.weight == 0.0 {
-            0.0
-        } else if cell.weight > 1.0 {
-            cell.deviations / (cell.weight - 1.0)
-        } else {
-            f64::NAN
-        };
+        variances[i] = mean_variance(cell.weight, cell.deviations);
     }
 }
 
@@ -476,12 +584,346 @@ fn merge_weighted_means(
         weights[i] = cell.weight;
         squares[i] += w2;
         means[i] = cell.mean;
-        let denominator = weighted_denominator(weights[i], squares[i]);
-        variances[i] = if denominator > 0.0 && denominator.is_finite() {
-            cell.deviations / denominator
-        } else {
-            f64::NAN
-        };
+        variances[i] = weighted_variance(weights[i], squares[i], cell.deviations);
+    }
+}
+
+/// Drops unit-extent axes and merges adjacent axes whose destination strides form a single contiguous run.
+fn coalesce_projection(in_shape: &[usize], axis_dst_strides: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let mut shape = Vec::with_capacity(in_shape.len());
+    let mut dst_strides = Vec::with_capacity(in_shape.len());
+    for (&len, &stride) in in_shape.iter().zip(axis_dst_strides) {
+        if len == 1 {
+            continue;
+        }
+        if let (Some(prev_len), Some(prev_stride)) = (shape.last_mut(), dst_strides.last_mut()) {
+            if stride.checked_mul(len) == Some(*prev_stride) {
+                *prev_len *= len;
+                *prev_stride = stride;
+                continue;
+            }
+        }
+        shape.push(len);
+        dst_strides.push(stride);
+    }
+    (shape, dst_strides)
+}
+
+/// Walks all cells described by `shape` and `dst_strides` in row-major source order, invoking `visit` once per
+/// innermost contiguous source run `(src_start, dst_start, len, dst_stride)`.
+fn try_walk_runs<E>(
+    shape: &[usize],
+    dst_strides: &[usize],
+    visit: &mut impl FnMut(usize, usize, usize, usize) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    fn rec<E>(
+        shape: &[usize],
+        dst_strides: &[usize],
+        src: &mut usize,
+        dst: usize,
+        visit: &mut impl FnMut(usize, usize, usize, usize) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        match (shape, dst_strides) {
+            ([], _) => {
+                let s = *src;
+                *src += 1;
+                visit(s, dst, 1, 0)
+            }
+            ([n], [stride]) => {
+                let s = *src;
+                *src += *n;
+                visit(s, dst, *n, *stride)
+            }
+            ([n, rest_shape @ ..], [stride, rest_strides @ ..]) => {
+                for i in 0..*n {
+                    rec(rest_shape, rest_strides, src, dst + i * *stride, visit)?;
+                }
+                Ok(())
+            }
+            _ => unreachable!("shape and dst_strides have the same length"),
+        }
+    }
+    let mut src = 0;
+    rec(shape, dst_strides, &mut src, 0, visit)
+}
+
+/// Infallible counterpart to [`try_walk_runs`].
+fn walk_runs(
+    shape: &[usize],
+    dst_strides: &[usize],
+    visit: &mut impl FnMut(usize, usize, usize, usize),
+) {
+    let result = try_walk_runs::<std::convert::Infallible>(
+        shape,
+        dst_strides,
+        &mut |src_start, dst_start, len, dst_stride| {
+            visit(src_start, dst_start, len, dst_stride);
+            Ok(())
+        },
+    );
+    match result {
+        Ok(()) => {}
+        Err(never) => match never {},
+    }
+}
+
+/// Copies a dense storage when every output cell corresponds to exactly one input cell (identity, axis permutation,
+/// or dropping unit-extent axes), preserving bit-exact values without floating-point arithmetic.
+fn copy_projected(
+    storage: &Storage,
+    out_cells: usize,
+    shape: &[usize],
+    dst_strides: &[usize],
+) -> Storage {
+    if shape.is_empty() || (shape == [out_cells] && dst_strides == [1]) {
+        return storage.clone();
+    }
+    let mut out = Storage::zeros(storage.storage_type(), out_cells);
+    for ((_, dst), (_, src)) in out.arrays_mut().into_iter().zip(storage.arrays()) {
+        match (dst, src) {
+            (ArrayMut::Int(dst), ArrayRef::Int(src)) => copy_slice(dst, src, shape, dst_strides),
+            (ArrayMut::Float(dst), ArrayRef::Float(src)) => {
+                copy_slice(dst, src, shape, dst_strides);
+            }
+            _ => unreachable!("storages of one type"),
+        }
+    }
+    out
+}
+
+fn copy_slice<T: Copy>(out: &mut [T], inp: &[T], shape: &[usize], dst_strides: &[usize]) {
+    walk_runs(
+        shape,
+        dst_strides,
+        &mut |src_start, dst_start, len, dst_stride| {
+            let chunk = &inp[src_start..src_start + len];
+            if dst_stride == 1 {
+                out[dst_start..dst_start + len].copy_from_slice(chunk);
+            } else {
+                let mut dst = dst_start;
+                for &x in chunk {
+                    out[dst] = x;
+                    dst += dst_stride;
+                }
+            }
+        },
+    );
+}
+
+/// Accumulates a dense storage into a single output buffer of `out_cells` cells in one pass over the input.
+fn sum_projected(
+    storage: &Storage,
+    out_cells: usize,
+    shape: &[usize],
+    dst_strides: &[usize],
+) -> Result<Storage> {
+    match storage {
+        Storage::Empty(t) => Ok(Storage::Empty(*t)),
+        Storage::Int { values } => {
+            let mut out = vec![0; out_cells];
+            sum_int(&mut out, values, shape, dst_strides)?;
+            Ok(Storage::Int { values: out })
+        }
+        Storage::Double { values } => {
+            let mut out = vec![0.0; out_cells];
+            sum_float(&mut out, values, shape, dst_strides);
+            Ok(Storage::Double { values: out })
+        }
+        Storage::Weighted { values, variances } => {
+            let mut out_values = vec![0.0; out_cells];
+            let mut out_variances = vec![0.0; out_cells];
+            sum_float(&mut out_values, values, shape, dst_strides);
+            sum_float(&mut out_variances, variances, shape, dst_strides);
+            Ok(Storage::Weighted {
+                values: out_values,
+                variances: out_variances,
+            })
+        }
+        Storage::Mean {
+            counts,
+            values,
+            variances,
+        } => Ok(project_means(
+            [counts, values, variances],
+            out_cells,
+            shape,
+            dst_strides,
+        )),
+        Storage::WeightedMean {
+            sum_of_weights,
+            sum_of_weights_squared,
+            values,
+            variances,
+        } => Ok(project_weighted_means(
+            [sum_of_weights, sum_of_weights_squared, values, variances],
+            out_cells,
+            shape,
+            dst_strides,
+        )),
+    }
+}
+
+fn sum_int(out: &mut [i64], inp: &[i64], shape: &[usize], dst_strides: &[usize]) -> Result<()> {
+    try_walk_runs(
+        shape,
+        dst_strides,
+        &mut |src_start, dst_start, len, dst_stride| {
+            let chunk = &inp[src_start..src_start + len];
+            if dst_stride == 0 {
+                let mut acc = out[dst_start];
+                for &x in chunk {
+                    acc = acc.checked_add(x).ok_or_else(|| {
+                        invalid(
+                            format!("storage.values[{dst_start}]"),
+                            format!("integer overflow adding {acc} and {x}"),
+                        )
+                    })?;
+                }
+                out[dst_start] = acc;
+            } else {
+                let mut dst = dst_start;
+                for &x in chunk {
+                    let cur = out[dst];
+                    out[dst] = cur.checked_add(x).ok_or_else(|| {
+                        invalid(
+                            format!("storage.values[{dst}]"),
+                            format!("integer overflow adding {cur} and {x}"),
+                        )
+                    })?;
+                    dst += dst_stride;
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+fn sum_float(out: &mut [f64], inp: &[f64], shape: &[usize], dst_strides: &[usize]) {
+    walk_runs(
+        shape,
+        dst_strides,
+        &mut |src_start, dst_start, len, dst_stride| {
+            let chunk = &inp[src_start..src_start + len];
+            if dst_stride == 0 {
+                let mut acc = out[dst_start];
+                for &x in chunk {
+                    acc += x;
+                }
+                out[dst_start] = acc;
+            } else if dst_stride == 1 {
+                for (o, &x) in out[dst_start..dst_start + len].iter_mut().zip(chunk) {
+                    *o += x;
+                }
+            } else {
+                let mut dst = dst_start;
+                for &x in chunk {
+                    out[dst] += x;
+                    dst += dst_stride;
+                }
+            }
+        },
+    );
+}
+
+fn project_means(
+    [in_counts, in_values, in_variances]: [&[f64]; 3],
+    out_cells: usize,
+    shape: &[usize],
+    dst_strides: &[usize],
+) -> Storage {
+    let mut counts = vec![0.0; out_cells];
+    let mut values = vec![0.0; out_cells];
+    // Stores running sums of squared deviations during accumulation; finalized into variances below.
+    let mut deviations = vec![0.0; out_cells];
+    walk_runs(
+        shape,
+        dst_strides,
+        &mut |src_start, dst_start, len, dst_stride| {
+            if dst_stride == 0 {
+                let mut cur = Moments::load(&counts, &values, &deviations, dst_start);
+                for s in src_start..src_start + len {
+                    cur = cur.merge(Moments::counted(
+                        in_counts[s],
+                        in_values[s],
+                        in_variances[s],
+                    ));
+                }
+                cur.store(&mut counts, &mut values, &mut deviations, dst_start);
+            } else {
+                let mut dst = dst_start;
+                for s in src_start..src_start + len {
+                    let cur = Moments::load(&counts, &values, &deviations, dst);
+                    cur.merge(Moments::counted(
+                        in_counts[s],
+                        in_values[s],
+                        in_variances[s],
+                    ))
+                    .store(&mut counts, &mut values, &mut deviations, dst);
+                    dst += dst_stride;
+                }
+            }
+        },
+    );
+    for (&c, v) in counts.iter().zip(&mut deviations) {
+        *v = mean_variance(c, *v);
+    }
+    Storage::Mean {
+        counts,
+        values,
+        variances: deviations,
+    }
+}
+
+fn project_weighted_means(
+    [in_weights, in_squares, in_values, in_variances]: [&[f64]; 4],
+    out_cells: usize,
+    shape: &[usize],
+    dst_strides: &[usize],
+) -> Storage {
+    let mut sum_of_weights = vec![0.0; out_cells];
+    let mut sum_of_weights_squared = vec![0.0; out_cells];
+    let mut values = vec![0.0; out_cells];
+    // Stores running weighted sums of squared deviations during accumulation; finalized into variances below.
+    let mut deviations = vec![0.0; out_cells];
+    walk_runs(
+        shape,
+        dst_strides,
+        &mut |src_start, dst_start, len, dst_stride| {
+            if dst_stride == 0 {
+                let mut cur = Moments::load(&sum_of_weights, &values, &deviations, dst_start);
+                let mut sq = sum_of_weights_squared[dst_start];
+                for s in src_start..src_start + len {
+                    let (w, w2) = (in_weights[s], in_squares[s]);
+                    cur = cur.merge(Moments::weighted(w, w2, in_values[s], in_variances[s]));
+                    sq += w2;
+                }
+                cur.store(&mut sum_of_weights, &mut values, &mut deviations, dst_start);
+                sum_of_weights_squared[dst_start] = sq;
+            } else {
+                let mut dst = dst_start;
+                for s in src_start..src_start + len {
+                    let (w, w2) = (in_weights[s], in_squares[s]);
+                    let cur = Moments::load(&sum_of_weights, &values, &deviations, dst);
+                    cur.merge(Moments::weighted(w, w2, in_values[s], in_variances[s]))
+                        .store(&mut sum_of_weights, &mut values, &mut deviations, dst);
+                    sum_of_weights_squared[dst] += w2;
+                    dst += dst_stride;
+                }
+            }
+        },
+    );
+    for ((&w, &w2), v) in sum_of_weights
+        .iter()
+        .zip(&sum_of_weights_squared)
+        .zip(&mut deviations)
+    {
+        *v = weighted_variance(w, w2, *v);
+    }
+    Storage::WeightedMean {
+        sum_of_weights,
+        sum_of_weights_squared,
+        values,
+        variances: deviations,
     }
 }
 

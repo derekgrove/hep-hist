@@ -1274,3 +1274,717 @@ fn metadata_value_ergonomics_and_eq_bits() {
         .insert("k".into(), 1.into());
     assert!(!h1.eq_bits(&h3));
 }
+
+/// Checks floating-point equality with relative tolerance `tol`, treating two `NaN`s as equal.
+fn assert_close(got: f64, expected: f64, tol: f64, context: &str) {
+    if expected.is_nan() {
+        assert!(got.is_nan(), "{context}: got {got}, expected NaN");
+    } else if expected == 0.0 {
+        assert!(
+            got.abs() <= tol,
+            "{context}: got {got}, expected 0 (tol {tol})"
+        );
+    } else {
+        let rel = (got - expected).abs() / expected.abs().max(1.0);
+        assert!(
+            rel <= tol,
+            "{context}: got {got}, expected {expected} (rel err {rel})"
+        );
+    }
+}
+
+/// Builds a 3D histogram of shape `[3, 2, 4]` (24 cells), either with flow bins enabled or disabled, tagged with
+/// histogram and per-axis metadata.
+fn three_d_for_project(with_flow: bool, storage: Storage) -> Histogram {
+    let axes = if with_flow {
+        vec![
+            Axis::regular(1, 0.0, 1.0).with_metadata("name", "x"),
+            Axis::boolean().with_metadata("name", "y"),
+            Axis::variable([0.0, 1.0, 3.0]).with_metadata("name", "z"),
+        ]
+    } else {
+        vec![
+            Axis::regular(3, 0.0, 3.0)
+                .without_flow()
+                .with_metadata("name", "x"),
+            Axis::category_int([10, 20])
+                .without_flow()
+                .with_metadata("name", "y"),
+            Axis::variable([0.0, 1.0, 2.0, 4.0, 8.0])
+                .without_flow()
+                .with_metadata("name", "z"),
+        ]
+    };
+    Histogram::new(axes, storage)
+        .unwrap()
+        .with_metadata("name", "h3")
+        .with_writer_info("test", "tag", "v1")
+}
+
+/// Generates deterministic raw samples per cell `(i, j, k)` for a `[3, 2, 4]` grid so `Mean` and `WeightedMean`
+/// projections can be verified directly against textbook sample/weighted moments of the pooled samples.
+fn cell_samples_3d(i: usize, j: usize, k: usize) -> Vec<(f64, f64)> {
+    // Include an empty cell at (0, 0, 0) and a single-sample cell at (1, 0, 0) alongside multi-sample cells.
+    if (i, j, k) == (0, 0, 0) {
+        return vec![];
+    }
+    if (i, j, k) == (1, 0, 0) {
+        return vec![(1.5, 42.0)];
+    }
+    let count = 2 + (i + j + k) % 3;
+    (0..count)
+        .map(|s| {
+            let weight = 0.5 + ((i * 7 + j * 3 + k * 5 + s * 11) % 9) as f64 * 0.25;
+            let value = (100 * i + 10 * j + k) as f64 + s as f64 * 1.75 - 0.5;
+            (weight, value)
+        })
+        .collect()
+}
+
+/// Computes `(count, mean, sample_variance)` from unweighted values.
+fn exact_mean_stats(samples: &[f64]) -> (f64, f64, f64) {
+    let n = samples.len() as f64;
+    if n == 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let mean = samples.iter().sum::<f64>() / n;
+    let var = if samples.len() > 1 {
+        samples.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)
+    } else {
+        f64::NAN
+    };
+    (n, mean, var)
+}
+
+/// Computes `(sum_w, sum_w2, weighted_mean, weighted_variance)` from `(weight, value)` pairs.
+fn exact_weighted_mean_stats(samples: &[(f64, f64)]) -> (f64, f64, f64, f64) {
+    let sum_w: f64 = samples.iter().map(|&(w, _)| w).sum();
+    let sum_w2: f64 = samples.iter().map(|&(w, _)| w * w).sum();
+    if sum_w == 0.0 {
+        return (0.0, sum_w2, 0.0, f64::NAN);
+    }
+    let mean = samples.iter().map(|&(w, x)| w * x).sum::<f64>() / sum_w;
+    let denom = sum_w - sum_w2 / sum_w;
+    let var = if denom > 0.0 {
+        samples
+            .iter()
+            .map(|&(w, x)| w * (x - mean).powi(2))
+            .sum::<f64>()
+            / denom
+    } else {
+        f64::NAN
+    };
+    (sum_w, sum_w2, mean, var)
+}
+
+#[test]
+fn project_3d_to_1d_2d_transpose_identity_and_0d_with_and_without_flow() {
+    let shape = [3usize, 2, 4];
+    let int_vals: Vec<i64> = (0..24)
+        .map(|c| {
+            let (i, j, k) = (c / 8, (c / 4) % 2, c % 4);
+            (10_000 * i + 100 * j + k + 1) as i64
+        })
+        .collect();
+    let dbl_vals: Vec<f64> = int_vals.iter().map(|&v| v as f64 + 0.25).collect();
+    let wgt_vars: Vec<f64> = dbl_vals.iter().map(|&v| v * 0.5 + 0.125).collect();
+
+    let (mut m_counts, mut m_vals, mut m_vars) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut wm_w, mut wm_w2, mut wm_vals, mut wm_vars) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for c in 0..24 {
+        let (i, j, k) = (c / 8, (c / 4) % 2, c % 4);
+        let samples = cell_samples_3d(i, j, k);
+        let plain: Vec<f64> = samples.iter().map(|&(_, x)| x).collect();
+        let (cnt, mean, var) = exact_mean_stats(&plain);
+        m_counts.push(cnt);
+        m_vals.push(mean);
+        m_vars.push(var);
+        let (w, w2, wmean, wvar) = exact_weighted_mean_stats(&samples);
+        wm_w.push(w);
+        wm_w2.push(w2);
+        wm_vals.push(wmean);
+        wm_vars.push(wvar);
+    }
+
+    let storages = [
+        Storage::Int {
+            values: int_vals.clone(),
+        },
+        Storage::Double {
+            values: dbl_vals.clone(),
+        },
+        Storage::Weighted {
+            values: dbl_vals.clone(),
+            variances: wgt_vars.clone(),
+        },
+        Storage::Mean {
+            counts: m_counts,
+            values: m_vals,
+            variances: m_vars,
+        },
+        Storage::WeightedMean {
+            sum_of_weights: wm_w,
+            sum_of_weights_squared: wm_w2,
+            values: wm_vals,
+            variances: wm_vars,
+        },
+    ];
+
+    let projections: &[&[usize]] = &[
+        &[],
+        &[0],
+        &[1],
+        &[2],
+        &[0, 1],
+        &[0, 2],
+        &[1, 2],
+        &[1, 0],
+        &[2, 0],
+        &[2, 1],
+        &[0, 1, 2],
+        &[2, 0, 1],
+    ];
+
+    for with_flow in [true, false] {
+        for storage in &storages {
+            let h = three_d_for_project(with_flow, storage.clone());
+            let expected_names = ["x", "y", "z"];
+
+            // 3D identity and 3D transpose round-trip are bit-exact.
+            assert!(h.project(&[0, 1, 2]).unwrap().eq_bits(&h));
+            let tr3 = h.project(&[2, 0, 1]).unwrap();
+            assert_eq!(tr3.shape(true), [4, 3, 2]);
+            assert!(tr3.project(&[1, 2, 0]).unwrap().eq_bits(&h));
+
+            // 2D identity and 2D transpose (&[0, 1] and &[1, 0]) on a 2D projection.
+            let h2d = h.project(&[0, 2]).unwrap();
+            assert!(h2d.project(&[0, 1]).unwrap().eq_bits(&h2d));
+            let h2d_t = h2d.project(&[1, 0]).unwrap();
+            assert!(h2d_t.project(&[1, 0]).unwrap().eq_bits(&h2d));
+            assert!(h2d_t.eq_bits(&h.project(&[2, 0]).unwrap()));
+
+            // 0D -> 0D identity.
+            let h0 = h.project(&[]).unwrap();
+            assert!(h0.project(&[]).unwrap().eq_bits(&h0));
+
+            for &keep in projections {
+                let p = h.project(keep).unwrap();
+                p.validate().unwrap();
+                let want_shape: Vec<usize> = keep.iter().map(|&d| shape[d]).collect();
+                assert_eq!(p.shape(true), want_shape);
+                assert_eq!(p.metadata, h.metadata);
+                assert_eq!(p.writer_info, h.writer_info);
+                let got_names: Vec<Option<&str>> = p.axes.iter().map(Axis::name).collect();
+                let want_names: Vec<Option<&str>> =
+                    keep.iter().map(|&d| Some(expected_names[d])).collect();
+                assert_eq!(got_names, want_names);
+
+                // Group input coordinates by output flat cell index to verify against direct formulas.
+                let out_cells = p.cells(true);
+                let mut groups: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); out_cells];
+                for i in 0..3 {
+                    for j in 0..2 {
+                        for k in 0..4 {
+                            let coords = [i, j, k];
+                            let out_idx: Vec<usize> = keep.iter().map(|&d| coords[d]).collect();
+                            let dst = p.position(&out_idx, true).unwrap();
+                            groups[dst].push((i, j, k));
+                        }
+                    }
+                }
+
+                match &p.storage {
+                    Storage::Int { values } => {
+                        for (dst, group) in groups.iter().enumerate() {
+                            let expected: i64 = group
+                                .iter()
+                                .map(|&(i, j, k)| int_vals[i * 8 + j * 4 + k])
+                                .sum();
+                            assert_eq!(values[dst], expected, "int keep={keep:?} dst={dst}");
+                        }
+                    }
+                    Storage::Double { values } => {
+                        for (dst, group) in groups.iter().enumerate() {
+                            let expected: f64 = group
+                                .iter()
+                                .map(|&(i, j, k)| dbl_vals[i * 8 + j * 4 + k])
+                                .sum();
+                            assert_close(values[dst], expected, 1e-14, "double");
+                        }
+                    }
+                    Storage::Weighted { values, variances } => {
+                        for (dst, group) in groups.iter().enumerate() {
+                            let exp_v: f64 = group
+                                .iter()
+                                .map(|&(i, j, k)| dbl_vals[i * 8 + j * 4 + k])
+                                .sum();
+                            let exp_var: f64 = group
+                                .iter()
+                                .map(|&(i, j, k)| wgt_vars[i * 8 + j * 4 + k])
+                                .sum();
+                            assert_close(values[dst], exp_v, 1e-14, "weighted.values");
+                            assert_close(variances[dst], exp_var, 1e-14, "weighted.variances");
+                        }
+                    }
+                    Storage::Mean {
+                        counts,
+                        values,
+                        variances,
+                    } => {
+                        for (dst, group) in groups.iter().enumerate() {
+                            let pooled: Vec<f64> = group
+                                .iter()
+                                .flat_map(|&(i, j, k)| {
+                                    cell_samples_3d(i, j, k).into_iter().map(|(_, x)| x)
+                                })
+                                .collect();
+                            let (ec, em, ev) = exact_mean_stats(&pooled);
+                            assert_close(counts[dst], ec, 1e-14, "mean.counts");
+                            assert_close(values[dst], em, 1e-12, "mean.values");
+                            assert_close(variances[dst], ev, 1e-11, "mean.variances");
+                        }
+                    }
+                    Storage::WeightedMean {
+                        sum_of_weights,
+                        sum_of_weights_squared,
+                        values,
+                        variances,
+                    } => {
+                        for (dst, group) in groups.iter().enumerate() {
+                            let pooled: Vec<(f64, f64)> = group
+                                .iter()
+                                .flat_map(|&(i, j, k)| cell_samples_3d(i, j, k))
+                                .collect();
+                            let (ew, ew2, em, ev) = exact_weighted_mean_stats(&pooled);
+                            assert_close(sum_of_weights[dst], ew, 1e-13, "wm.sum_of_weights");
+                            assert_close(
+                                sum_of_weights_squared[dst],
+                                ew2,
+                                1e-13,
+                                "wm.sum_of_weights_squared",
+                            );
+                            assert_close(values[dst], em, 1e-12, "wm.values");
+                            assert_close(variances[dst], ev, 1e-11, "wm.variances");
+                        }
+                    }
+                    Storage::Empty(_) => panic!("dense histogram projected to Empty"),
+                }
+            }
+
+            // Sequential projection equals one-shot projection (exact for non-profile, within fp tol for profile).
+            let seq = h.project(&[0, 2]).unwrap().project(&[1]).unwrap();
+            let direct = h.project(&[2]).unwrap();
+            for ((k, a), (_, b)) in seq.storage.arrays().iter().zip(direct.storage.arrays()) {
+                match (a, b) {
+                    (hep_hist::ArrayRef::Int(a), hep_hist::ArrayRef::Int(b)) => {
+                        assert_eq!(a, &b, "{k}");
+                    }
+                    (hep_hist::ArrayRef::Float(a), hep_hist::ArrayRef::Float(b)) => {
+                        for (&x, &y) in a.iter().zip(b) {
+                            assert_close(x, y, 1e-12, k);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // Empty storage stays Empty for every storage type and projection.
+        for st in [
+            StorageType::Int,
+            StorageType::Double,
+            StorageType::Weighted,
+            StorageType::Mean,
+            StorageType::WeightedMean,
+        ] {
+            let empty = three_d_for_project(with_flow, Storage::Empty(st));
+            for &keep in projections {
+                let p = empty.project(keep).unwrap();
+                p.validate().unwrap();
+                assert_eq!(p.storage, Storage::Empty(st));
+                assert_eq!(
+                    p.shape(true),
+                    keep.iter().map(|&d| shape[d]).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn project_matches_merge_of_slices_and_profile_edge_cells() {
+    // 2D shape [4, 3]: row 0 all empty, row 1 single fill in col 1, row 2 two single fills, row 3 multi-fill cells.
+    let axes = vec![
+        Axis::regular(2, 0.0, 2.0),     // extent 4 (with flow)
+        Axis::category_str(["a", "b"]), // extent 3 (with flow)
+    ];
+
+    let mean = Histogram::new(
+        axes.clone(),
+        Storage::Mean {
+            counts: vec![
+                0.0, 0.0, 0.0, // row 0: all empty -> count 0, val 0, var 0
+                0.0, 1.0, 0.0, // row 1: single fill -> count 1, val 15, var NaN
+                1.0, 0.0,
+                1.0, // row 2: two single fills (10 and 20) -> count 2, mean 15, var 50
+                2.0, 3.0, 5.0, // row 3: multi-fill cells -> count 10, mean 23, var 696/9
+            ],
+            values: vec![
+                0.0, 0.0, 0.0, //
+                0.0, 15.0, 0.0, //
+                10.0, 0.0, 20.0, //
+                10.0, 20.0, 30.0, //
+            ],
+            variances: vec![
+                0.0,
+                0.0,
+                0.0, //
+                0.0,
+                f64::NAN,
+                0.0, //
+                f64::NAN,
+                0.0,
+                f64::NAN, //
+                4.0,
+                9.0,
+                16.0, //
+            ],
+        },
+    )
+    .unwrap();
+
+    let proj = mean.project(&[0]).unwrap();
+    assert_eq!(proj.counts(true).unwrap(), [0.0, 1.0, 2.0, 10.0]);
+    assert_eq!(proj.values(true), [0.0, 15.0, 15.0, 23.0]);
+    let vars = proj.variances(true).unwrap();
+    assert_eq!(vars[0], 0.0);
+    assert!(vars[1].is_nan());
+    assert_close(vars[2], 50.0, 1e-14, "row 2 mean variance");
+    assert_close(vars[3], 696.0 / 9.0, 1e-14, "row 3 mean variance");
+
+    // Verify agreement with Histogram::merge over the 3 column slices.
+    let cols: Vec<Histogram> = (0..3)
+        .map(|col| {
+            let pick = |src: &[f64]| (0..4).map(|r| src[r * 3 + col]).collect::<Vec<_>>();
+            Histogram::new(
+                vec![axes[0].clone()],
+                Storage::Mean {
+                    counts: pick(&mean.counts(true).unwrap()),
+                    values: pick(&mean.values(true)),
+                    variances: pick(&mean.variances(true).unwrap()),
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    let merged = Histogram::merge(&cols).unwrap();
+    assert_eq!(proj.counts(true), merged.counts(true));
+    assert_eq!(proj.values(true), merged.values(true));
+    for (i, (&a, b)) in proj
+        .variances(true)
+        .unwrap()
+        .iter()
+        .zip(merged.variances(true).unwrap())
+        .enumerate()
+    {
+        assert_close(a, b, 1e-13, &format!("mean merge parity row {i}"));
+    }
+
+    // WeightedMean edge cases: all empty -> NaN, single weighted fill -> NaN, two weighted fills -> exact variance.
+    let wm = Histogram::new(
+        axes.clone(),
+        Storage::WeightedMean {
+            sum_of_weights: vec![
+                0.0, 0.0, 0.0, // row 0: empty
+                0.0, 2.5, 0.0, // row 1: single fill w=2.5, w2=6.25
+                2.0, 0.0, 3.0, // row 2: two fills (w=2, x=10) and (w=3, x=20)
+                1.0, 2.0, 4.0, // row 3: general weighted cells
+            ],
+            sum_of_weights_squared: vec![
+                0.0, 0.0, 0.0, //
+                0.0, 6.25, 0.0, //
+                4.0, 0.0, 9.0, //
+                0.5, 2.0, 6.0, //
+            ],
+            values: vec![
+                0.0, 0.0, 0.0, //
+                0.0, 7.0, 0.0, //
+                10.0, 0.0, 20.0, //
+                1.0, 4.0, 10.0, //
+            ],
+            variances: vec![
+                f64::NAN,
+                f64::NAN,
+                f64::NAN, //
+                f64::NAN,
+                f64::NAN,
+                f64::NAN, //
+                f64::NAN,
+                f64::NAN,
+                f64::NAN, //
+                2.0,
+                3.0,
+                5.0, //
+            ],
+        },
+    )
+    .unwrap();
+    let wproj = wm.project(&[0]).unwrap();
+    assert_eq!(wproj.sum_of_weights(true).unwrap(), [0.0, 2.5, 5.0, 7.0]);
+    assert_eq!(
+        wproj.sum_of_weights_squared(true).unwrap(),
+        [0.0, 6.25, 13.0, 8.5]
+    );
+    assert_close(wproj.values(true)[0], 0.0, 1e-14, "wm row 0 val");
+    assert_close(wproj.values(true)[1], 7.0, 1e-14, "wm row 1 val");
+    assert_close(wproj.values(true)[2], 16.0, 1e-14, "wm row 2 val");
+    let wvars = wproj.variances(true).unwrap();
+    assert!(wvars[0].is_nan());
+    assert!(wvars[1].is_nan());
+    assert_close(wvars[2], 50.0, 1e-14, "wm row 2 var");
+
+    let wcols: Vec<Histogram> = (0..3)
+        .map(|col| {
+            let pick = |src: &[f64]| (0..4).map(|r| src[r * 3 + col]).collect::<Vec<_>>();
+            Histogram::new(
+                vec![axes[0].clone()],
+                Storage::WeightedMean {
+                    sum_of_weights: pick(&wm.sum_of_weights(true).unwrap()),
+                    sum_of_weights_squared: pick(&wm.sum_of_weights_squared(true).unwrap()),
+                    values: pick(&wm.values(true)),
+                    variances: pick(&wm.variances(true).unwrap()),
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    let wmerged = Histogram::merge(&wcols).unwrap();
+    assert_close(
+        wproj.values(true)[3],
+        wmerged.values(true)[3],
+        1e-13,
+        "wm row 3 merge parity val",
+    );
+    assert_close(
+        wvars[3],
+        wmerged.variances(true).unwrap()[3],
+        1e-13,
+        "wm row 3 merge parity var",
+    );
+}
+
+#[test]
+fn project_preserves_dense_vs_empty_and_unit_axes() {
+    let zero_axis = Axis::new(AxisKind::CategoryInt {
+        categories: vec![],
+        flow: false,
+    });
+    for st in [
+        StorageType::Int,
+        StorageType::Double,
+        StorageType::Weighted,
+        StorageType::Mean,
+        StorageType::WeightedMean,
+    ] {
+        // Dense [Boolean, CategoryInt([], flow=false)] projected onto &[0] MUST stay dense zeros, not Empty.
+        let dense = Histogram::zeros(vec![Axis::boolean(), zero_axis.clone()], st).unwrap();
+        assert!(!dense.storage.is_empty());
+
+        let p0 = dense.project(&[0]).unwrap();
+        p0.validate().unwrap();
+        assert!(!p0.storage.is_empty(), "{st:?} flipped to Empty on &[0]");
+        assert!(p0.storage.eq_bits(&Storage::zeros(st, 2)));
+
+        let p1 = dense.project(&[1]).unwrap();
+        p1.validate().unwrap();
+        assert!(!p1.storage.is_empty(), "{st:?} flipped to Empty on &[1]");
+        assert!(p1.storage.eq_bits(&Storage::zeros(st, 0)));
+
+        let p_scalar = dense.project(&[]).unwrap();
+        p_scalar.validate().unwrap();
+        assert!(
+            !p_scalar.storage.is_empty(),
+            "{st:?} flipped to Empty on &[]"
+        );
+        assert!(p_scalar.storage.eq_bits(&Storage::zeros(st, 1)));
+
+        // Empty [Boolean, CategoryInt([], flow=false)] stays Empty on all valid projections.
+        let empty =
+            Histogram::new(vec![Axis::boolean(), zero_axis.clone()], Storage::Empty(st)).unwrap();
+        for keep in [&[0][..], &[1][..], &[][..], &[1, 0][..]] {
+            let p = empty.project(keep).unwrap();
+            p.validate().unwrap();
+            assert_eq!(p.storage, Storage::Empty(st));
+        }
+    }
+
+    // Dropping a unit-extent axis (or transposing across one) preserves bit patterns like -0.0 and count=1 var=0.0.
+    let unit = Axis::category_int([7]).without_flow();
+    let h_dbl = Histogram::new(
+        vec![
+            Axis::boolean(),
+            unit.clone(),
+            Axis::regular(2, 0.0, 2.0).without_flow(),
+        ],
+        Storage::Double {
+            values: vec![-0.0, 1.5, -2.5, f64::NAN],
+        },
+    )
+    .unwrap();
+    let dropped = h_dbl.project(&[0, 2]).unwrap();
+    assert!(dropped.storage.eq_bits(&Storage::Double {
+        values: vec![-0.0, 1.5, -2.5, f64::NAN],
+    }));
+    let transposed = h_dbl.project(&[2, 0]).unwrap();
+    assert!(transposed.storage.eq_bits(&Storage::Double {
+        values: vec![-0.0, -2.5, 1.5, f64::NAN],
+    }));
+
+    let h_mean = Histogram::new(
+        vec![Axis::boolean(), unit],
+        Storage::Mean {
+            counts: vec![1.0, 0.0],
+            values: vec![3.5, 0.0],
+            variances: vec![0.0, 0.0],
+        },
+    )
+    .unwrap();
+    assert!(h_mean
+        .project(&[0])
+        .unwrap()
+        .storage
+        .eq_bits(&h_mean.storage));
+
+    // 5D projection with mixed unit and coalesced axes: shape [2, 1, 3, 1, 2] (12 cells).
+    let axes5 = vec![
+        Axis::boolean(),
+        Axis::category_int([1]).without_flow(),
+        Axis::regular(1, 0.0, 1.0),
+        Axis::category_int([2]).without_flow(),
+        Axis::boolean(),
+    ];
+    let vals5: Vec<i64> = (1..=12).collect();
+    let h5 = Histogram::new(axes5, Storage::Int { values: vals5 }).unwrap();
+    assert_eq!(h5.project(&[]).unwrap().int_values(true).unwrap(), [78]);
+    assert_eq!(
+        h5.project(&[0]).unwrap().int_values(true).unwrap(),
+        [21, 57]
+    );
+    assert_eq!(
+        h5.project(&[4, 0]).unwrap().int_values(true).unwrap(),
+        [9, 27, 12, 30]
+    );
+    assert_eq!(
+        h5.project(&[2]).unwrap().int_values(true).unwrap(),
+        [18, 26, 34]
+    );
+}
+
+#[test]
+fn project_rejects_invalid_axes_overflow_and_max_cells() {
+    let h = three_d_for_project(
+        true,
+        Storage::Double {
+            values: vec![1.0; 24],
+        },
+    );
+
+    // Out-of-bounds and duplicate axis indices.
+    let err = |keep: &[usize]| h.project(keep).unwrap_err();
+    assert!(matches!(err(&[3]), Error::Invalid { ref at, .. } if at == "axes"));
+    assert!(matches!(err(&[usize::MAX]), Error::Invalid { ref at, .. } if at == "axes"));
+    assert!(matches!(err(&[0, 0]), Error::Invalid { ref at, .. } if at == "axes"));
+    assert!(matches!(err(&[1, 2, 1]), Error::Invalid { ref at, .. } if at == "axes"));
+
+    // 0D histogram rejects any axis index.
+    let scalar = Histogram::new(vec![], Storage::Int { values: vec![5] }).unwrap();
+    assert!(matches!(
+        scalar.project(&[0]).unwrap_err(),
+        Error::Invalid { ref at, .. } if at == "axes"
+    ));
+
+    // MAX_CELLS invariant: [2^28, 2^28, 0] is valid (0 cells total), but projecting onto &[0, 1] would produce
+    // 2^56 cells (> MAX_CELLS) and MUST be rejected for both dense and Empty storages.
+    let huge = Axis::regular(MAX_CELLS, 0.0, 1.0).without_flow();
+    let zero_axis = Axis::new(AxisKind::CategoryInt {
+        categories: vec![],
+        flow: false,
+    });
+    for st in [
+        StorageType::Int,
+        StorageType::Double,
+        StorageType::Weighted,
+        StorageType::Mean,
+        StorageType::WeightedMean,
+    ] {
+        let dense_huge =
+            Histogram::zeros(vec![huge.clone(), huge.clone(), zero_axis.clone()], st).unwrap();
+        let e = dense_huge.project(&[0, 1]).unwrap_err();
+        assert!(
+            matches!(e, Error::Invalid { ref at, ref reason } if at == "axes" && reason.contains(&MAX_CELLS.to_string())),
+            "{st:?} dense: unexpected error {e}"
+        );
+        // Projecting onto &[2] keeps 0 cells (<= MAX_CELLS) and preserves dense storage.
+        let p2 = dense_huge.project(&[2]).unwrap();
+        assert!(!p2.storage.is_empty());
+        assert_eq!(p2.cells(true), 0);
+
+        let empty_huge = Histogram::new(
+            vec![huge.clone(), huge.clone(), zero_axis.clone()],
+            Storage::Empty(st),
+        )
+        .unwrap();
+        let e = empty_huge.project(&[0, 1]).unwrap_err();
+        assert!(
+            matches!(e, Error::Invalid { ref at, ref reason } if at == "axes" && reason.contains(&MAX_CELLS.to_string())),
+            "{st:?} empty: unexpected error {e}"
+        );
+        assert_eq!(
+            empty_huge.project(&[2]).unwrap().storage,
+            Storage::Empty(st)
+        );
+    }
+
+    // Integer overflow on positive and negative limits, plus boundary values that do not overflow.
+    let pos_ovf = Histogram::new(
+        vec![Axis::boolean()],
+        Storage::Int {
+            values: vec![i64::MAX, 1],
+        },
+    )
+    .unwrap();
+    let msg = pos_ovf.project(&[]).unwrap_err().to_string();
+    assert!(msg.contains("integer overflow"), "{msg}");
+
+    let neg_ovf = Histogram::new(
+        vec![Axis::boolean(), Axis::boolean()],
+        Storage::Int {
+            values: vec![0, i64::MIN, 0, -1],
+        },
+    )
+    .unwrap();
+    let msg = neg_ovf.project(&[1]).unwrap_err().to_string();
+    assert!(msg.contains("integer overflow"), "{msg}");
+
+    let boundary = Histogram::new(
+        vec![Axis::boolean(), Axis::boolean()],
+        Storage::Int {
+            values: vec![i64::MAX, i64::MIN, 0, 0],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        boundary.project(&[1]).unwrap().int_values(true).unwrap(),
+        [i64::MAX, i64::MIN]
+    );
+    assert_eq!(
+        boundary.project(&[1, 0]).unwrap().int_values(true).unwrap(),
+        [i64::MAX, 0, i64::MIN, 0]
+    );
+
+    // Invalid receiver histogram fails validation before projection.
+    let mut bad = h;
+    bad.storage = Storage::Double { values: vec![1.0] };
+    assert!(bad.project(&[0]).is_err());
+}

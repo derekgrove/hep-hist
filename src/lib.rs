@@ -7,7 +7,8 @@
 //! flow bins, builders, accessors and bin lookup), a [`Storage`] (int, double, weighted, mean, weighted_mean, or
 //! empty) whose arrays hold every cell flow bins included in row-major order, and the `metadata` and `writer_info`
 //! maps. Histograms with matching axes and storage types can be merged bin-by-bin ([`Histogram::add`],
-//! [`Histogram::merge`], implementing `uhi.io.ops.add`); filling individual events is left to callers.
+//! [`Histogram::merge`], implementing `uhi.io.ops.add`) or projected onto any subset or permutation of axes
+//! ([`Histogram::project`]); filling individual events is left to callers.
 //!
 //! With the `root` feature, `root` converts hep-root's `TH1`–`TH3`, `TProfile`–`TProfile3D`, `THn*`, and
 //! `THnSparse*` objects into histograms, writes histograms of one to three axes back into hep-root's writer (as
