@@ -25,8 +25,9 @@
 //! - Sparse storages: the dense arrays filled in from them, cells x arrays of the storage (1 to 4) x 8 bytes, whatever
 //!   the size of the file. Sparse `int` values are validated on the compact sparse slice before the dense `i64` array
 //!   is allocated. The sparse storages of one file together fill in at most `MAX_CELLS` numbers, 2 GiB: a file of a
-//!   few hundred bytes can make the reader allocate that much. Each filled cell the file lists also takes its index
-//!   and a position (about 24 bytes).
+//!   few hundred bytes can make the reader allocate that much. While one is filled in, its index and a position (16
+//!   bytes for each filled cell on one axis, 8 more for each further axis) and one byte for each cell of the
+//!   histogram, to find cells listed twice, are held too.
 //! - Empty storages: nothing; the storage keeps its type only (`Histogram::values` makes zeros when asked).
 //! - While a JSON text is parsed, before anything in it is checked, a tree of it: each rectangular nested list of
 //!   numbers is one array of 8 bytes a number, and any other value (an object, a string, a list that is not

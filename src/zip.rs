@@ -27,18 +27,17 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use ::zip::write::SimpleFileOptions;
 use ::zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::array::Array;
 use crate::error::{invalid, Error, Result};
-use crate::histogram::Histogram;
-use crate::json::{self, ArraySink, Arrays, Budget};
+use crate::histogram::{Histogram, MAX_CELLS};
+use crate::json::{self, Source};
 use crate::npy;
-use crate::storage::ArrayRef;
+use crate::tree;
 
 /// Default maximum cumulative decompressed bytes read by a [`ZipReader`] (2 GiB, matching `MAX_CELLS * 8`).
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -113,17 +112,21 @@ pub fn write_with<'a, W: Write + Seek, N: AsRef<str>>(
         let name = name.as_ref();
         json::check_name(name, &mut names)?;
         h.validate()
-            .map_err(|e| json::prefixed(e, &format!("{name}.json:")))?;
+            .map_err(|e| e.within(&format!("{name}.json:")))?;
         let mut entries = Vec::new();
         let mut text = String::new();
-        json::write_histogram_sink(
+        json::write_histogram(
             &mut text,
             h,
-            &mut ZipSink {
-                name,
-                entries: &mut entries,
-            },
             options.sparse,
+            &mut |out, axis, key, shape, array| {
+                let path = match axis {
+                    Some(i) => format!("{name}_axis_{i}_{key}.npy"),
+                    None => format!("{name}_storage_{key}.npy"),
+                };
+                json::push_string(out, &path);
+                entries.push((path, npy::write(shape, array)));
+            },
         );
         entries.push((format!("{name}.json"), text.into_bytes()));
         for (path, bytes) in entries {
@@ -196,7 +199,6 @@ pub struct ZipReader<R> {
     zip: ZipArchive<R>,
     length: u64,
     names: Vec<String>,
-    name_set: HashSet<String>,
     max_decompressed_bytes: u64,
     bytes_read: u64,
 }
@@ -211,10 +213,10 @@ impl<R> fmt::Debug for ZipReader<R> {
     }
 }
 
-impl ZipReader<std::io::BufReader<std::fs::File>> {
+impl ZipReader<BufReader<std::fs::File>> {
     /// Opens the zip file at `path` for selective or full reading.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::new(std::io::BufReader::new(std::fs::File::open(path)?))
+        Self::new(BufReader::new(std::fs::File::open(path)?))
     }
 }
 
@@ -222,41 +224,37 @@ impl<R: Read + Seek> ZipReader<R> {
     /// Opens a zip archive from `reader` and validates its `.json` entry names.
     pub fn new(mut reader: R) -> Result<Self> {
         let length = reader.seek(SeekFrom::End(0))?;
-        let eocd_hint = read_eocd_hint(&mut reader, length)?;
-        reader.seek(SeekFrom::Start(0))?;
-        let zip = ZipArchive::new(reader)?;
-        // ZipArchive stores entries in an IndexMap keyed by filename, which silently overwrites duplicate names in
-        // the central directory. If EOCD's entry count matches zip.len() (the fast path for normal archives), all
-        // entry names are guaranteed unique; otherwise scan the central directory to refuse duplicate `.json` names.
-        let proven_unique = eocd_hint.is_some_and(|(total_entries, rel_cd_offset)| {
+        let end = end_record(&mut reader, length)?;
+        reader.rewind()?;
+        let mut zip = ZipArchive::new(reader)?;
+        // Of several entries of one name, ZipArchive keeps the last without a word. None was dropped when it has as
+        // many as the archive's end record counts; that this is the record it went by, the start of the central
+        // directory tells. Otherwise the names in the directory are gone through, to refuse a repeated `.json`.
+        let directory = zip.central_directory_start();
+        let counted = end.is_some_and(|(entries, start)| {
             zip.comment().is_empty()
                 && zip.zip64_comment().is_none()
-                && rel_cd_offset.checked_add(zip.offset()) == Some(zip.central_directory_start())
-                && total_entries == zip.len() as u64
+                && start.checked_add(zip.offset()) == Some(directory)
+                && entries == zip.len() as u64
         });
-        let zip = if proven_unique {
-            zip
-        } else {
-            let cd_start = zip.central_directory_start();
+        if !counted {
             let mut reader = zip.into_inner();
-            check_central_directory_duplicate_json(&mut reader, cd_start, length)?;
-            reader.seek(SeekFrom::Start(0))?;
-            ZipArchive::new(reader)?
-        };
+            check_json_names_unique(&mut reader, directory)?;
+            reader.rewind()?;
+            zip = ZipArchive::new(reader)?;
+        }
         let mut names = Vec::new();
-        let mut name_set = HashSet::new();
+        let mut seen = HashSet::new();
         for entry in zip.file_names() {
-            let Some(name) = entry.strip_suffix(".json") else {
-                continue;
-            };
-            json::check_name(name, &mut name_set).map_err(|e| json::prefixed(e, entry))?;
-            names.push(name.to_string());
+            if let Some(name) = entry.strip_suffix(".json") {
+                json::check_name(name, &mut seen).map_err(|e| e.within(entry))?;
+                names.push(name.to_string());
+            }
         }
         Ok(ZipReader {
             zip,
             length,
             names,
-            name_set,
             max_decompressed_bytes: DEFAULT_MAX_DECOMPRESSED_BYTES,
             bytes_read: 0,
         })
@@ -276,7 +274,7 @@ impl<R: Read + Seek> ZipReader<R> {
 
     /// Whether the archive contains a histogram named `name`.
     pub fn contains(&self, name: &str) -> bool {
-        self.name_set.contains(name)
+        self.zip.index_for_name(&format!("{name}.json")).is_some()
     }
 
     /// Decodes only the histogram named `name` and its referenced `.npy` entries, enforcing per-histogram `.npy`
@@ -288,44 +286,47 @@ impl<R: Read + Seek> ZipReader<R> {
                 format!("the zip file has no histogram {name:?}"),
             ));
         }
-        let mut loaded = HashSet::new();
-        let mut budget = Budget::new();
-        self.read_histogram(name, &mut loaded, &mut budget)
+        self.read_histogram(name, &mut HashSet::new(), &mut { MAX_CELLS })
     }
 
     /// Decodes every histogram in the archive, enforcing archive-wide `.npy` uniqueness, sparse-storage budget,
     /// CRC32 verification, and the cumulative decompressed-byte limit.
     pub fn read_all(&mut self) -> Result<BTreeMap<String, Histogram>> {
-        let mut loaded = HashSet::new();
-        let mut budget = Budget::new();
-        let mut out = BTreeMap::new();
-        for i in 0..self.names.len() {
-            let name = self.names[i].clone();
-            let h = self.read_histogram(&name, &mut loaded, &mut budget)?;
-            out.insert(name, h);
-        }
-        Ok(out)
+        let (mut loaded, mut budget) = (HashSet::new(), MAX_CELLS);
+        let names = self.names.clone().into_iter();
+        names
+            .map(|name| {
+                let h = self.read_histogram(&name, &mut loaded, &mut budget)?;
+                Ok((name, h))
+            })
+            .collect()
     }
 
+    /// One histogram, given the `.npy` entries `loaded` before it and the numbers that sparse storages may still
+    /// fill in.
     fn read_histogram(
         &mut self,
         name: &str,
         loaded: &mut HashSet<String>,
-        budget: &mut Budget,
+        budget: &mut usize,
     ) -> Result<Histogram> {
         let entry = format!("{name}.json");
-        let text = self.entry(&entry, &entry)?;
-        let text = String::from_utf8(text)
+        let text = String::from_utf8(self.entry(&entry, &entry)?)
             .map_err(|_| invalid(&entry, "the JSON entry is not UTF-8 text"))?;
-        let mut value = json::parse(&text).map_err(|e| match e {
-            Error::Json(e) => invalid(&entry, format!("JSON syntax: {e}")),
-            other => other,
-        })?;
-        let mut loader = Loader {
-            reader: self,
-            loaded,
+        let value = tree::parse(&text).map_err(|e| invalid(&entry, format!("JSON syntax: {e}")))?;
+        let load = &mut |path: &str, at: &str| {
+            if !loaded.insert(path.to_string()) {
+                let reason = format!("the zip entry {path:?} is the array of an earlier key too");
+                return Err(invalid(at, reason));
+            }
+            npy::read(&self.entry(path, at)?, &format!("{at} ({path})"))
         };
-        json::histogram(&mut value, &format!("{entry}:"), &mut loader, budget)
+        let flat = false;
+        json::histogram(
+            value,
+            &format!("{entry}:"),
+            &mut Source { load, flat, budget },
+        )
     }
 
     /// Reads one stored or deflated entry, verifying its CRC32 checksum and enforcing streaming decompression bounds.
@@ -333,351 +334,137 @@ impl<R: Read + Seek> ZipReader<R> {
         let Some(index) = self.zip.index_for_name(name) else {
             return Err(invalid(at, format!("the zip file has no entry {name:?}")));
         };
+        let bad = |what: String| invalid(at, format!("the zip entry {name:?} {what}"));
         // Raw, the entry's compression method can be checked before opening the decoding reader.
-        let method = {
-            let raw = self.zip.by_index_raw(index)?;
-            raw.compression()
-        };
-        match method {
-            CompressionMethod::Stored | CompressionMethod::Deflated => {}
-            other => {
-                use CompressionMethod as M;
-                let known = [
-                    (M::DEFLATE64, "Deflate64, method 9"),
-                    (M::BZIP2, "bzip2, method 12"),
-                    (M::LZMA, "LZMA, method 14"),
-                    (M::ZSTD, "Zstandard, method 93"),
-                    (M::XZ, "XZ, method 95"),
-                    (M::AES, "AES encryption, method 99"),
-                ];
-                let label = known
-                    .iter()
-                    .find(|(m, _)| *m == other)
-                    .map_or_else(|| format!("{other:?}"), |(_, n)| (*n).to_string());
-                return Err(Error::Unsupported(format!(
-                    "zip entry {name:?} is compressed ({label}); hep-hist reads stored and deflated entries"
-                )));
-            }
+        let method = self.zip.by_index_raw(index)?.compression();
+        if !matches!(
+            method,
+            CompressionMethod::Stored | CompressionMethod::Deflated
+        ) {
+            return Err(Error::Unsupported(format!(
+                "zip entry {name:?} is compressed ({}); hep-hist reads stored and deflated entries",
+                method_label(method)
+            )));
         }
         let mut file = self.zip.by_index(index)?;
-        let declared_size = file.size();
-        let compressed_size = file.compressed_size();
-        if method == CompressionMethod::Stored && declared_size > self.length {
-            return Err(invalid(
-                at,
-                format!(
-                    "the zip entry {name:?} claims {declared_size} bytes in an archive of {}",
-                    self.length
-                ),
-            ));
+        let (declared, compressed, length) = (file.size(), file.compressed_size(), self.length);
+        if method == CompressionMethod::Stored && declared > length {
+            return Err(bad(format!(
+                "claims {declared} bytes in an archive of {length}"
+            )));
         }
-        if compressed_size > self.length {
-            return Err(invalid(
-                at,
-                format!(
-                    "the zip entry {name:?} claims {compressed_size} compressed bytes in an archive of {}",
-                    self.length
-                ),
-            ));
+        if compressed > length {
+            return Err(bad(format!(
+                "claims {compressed} compressed bytes in an archive of {length}"
+            )));
         }
-        let remaining = self.max_decompressed_bytes.saturating_sub(self.bytes_read);
-        if declared_size > remaining {
-            return Err(invalid(
-                at,
-                format!(
-                    "the zip entry {name:?} claims {declared_size} bytes, exceeding the remaining decompressed-byte limit of {remaining} (max {})",
-                    self.max_decompressed_bytes
-                ),
-            ));
+        let limit = self.max_decompressed_bytes;
+        let remaining = limit.saturating_sub(self.bytes_read);
+        if declared > remaining {
+            return Err(bad(format!(
+                "claims {declared} bytes, exceeding the remaining decompressed-byte limit of {remaining} (max {limit})"
+            )));
         }
-        if declared_size > isize::MAX as u64 {
-            return Err(invalid(
-                at,
-                format!("the zip entry {name:?} claims {declared_size} bytes, which exceeds memory limits"),
-            ));
-        }
-        // Cap pre-allocation so a lying header on a short/truncated stream cannot trigger OOM.
-        let prealloc =
-            usize::try_from(declared_size.min(MAX_PREALLOC)).unwrap_or(MAX_PREALLOC as usize);
-        let mut bytes = Vec::with_capacity(prealloc);
-        let map_io = |e: std::io::Error| match e.kind() {
-            std::io::ErrorKind::InvalidData
-            | std::io::ErrorKind::InvalidInput
-            | std::io::ErrorKind::UnexpectedEof => {
-                invalid(at, format!("the zip entry {name:?} is corrupt: {e}"))
+        // Up to one byte more than declared: at the end of the entry the zip crate verifies its checksum, and the
+        // extra byte of one that goes on tells that its header lies.
+        let mut bytes = Vec::with_capacity(declared.min(MAX_PREALLOC) as usize);
+        let read = (&mut file)
+            .take(declared.saturating_add(1))
+            .read_to_end(&mut bytes);
+        let size = bytes.len() as u64;
+        self.bytes_read = self.bytes_read.saturating_add(size);
+        read.map_err(|e| match e.kind() {
+            ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::UnexpectedEof => {
+                bad(format!("is corrupt: {e}"))
             }
             _ => Error::Io(e),
-        };
-        // Read at most `declared_size` bytes without over-allocating at EOF, then probe one more byte on the stack:
-        // hitting EOF triggers zip's Crc32Reader verification, while any extra byte rejects a lying header at once.
-        let read_res = (&mut file).take(declared_size).read_to_end(&mut bytes);
-        self.bytes_read = self.bytes_read.saturating_add(bytes.len() as u64);
-        read_res.map_err(&map_io)?;
-        if bytes.len() as u64 != declared_size {
-            return Err(invalid(
-                at,
-                format!(
-                    "the zip entry {name:?} holds {} of its {declared_size} bytes",
-                    bytes.len()
-                ),
-            ));
+        })?;
+        if size < declared {
+            return Err(bad(format!("holds {size} of its {declared} bytes")));
         }
-        let mut extra = [0u8; 1];
-        let extra_read = loop {
-            match file.read(&mut extra) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(map_io(e)),
-            }
-        };
-        if extra_read > 0 {
-            self.bytes_read = self.bytes_read.saturating_add(extra_read as u64);
-            return Err(invalid(
-                at,
-                format!(
-                    "the zip entry {name:?} yields more than its declared {declared_size} bytes"
-                ),
-            ));
+        if size > declared {
+            return Err(bad(format!(
+                "yields more than its declared {declared} bytes"
+            )));
         }
         Ok(bytes)
     }
 }
 
-struct Loader<'a, R> {
-    reader: &'a mut ZipReader<R>,
-    loaded: &'a mut HashSet<String>,
+/// What an entry that this crate does not read is compressed with.
+fn method_label(method: CompressionMethod) -> String {
+    let known = match method {
+        CompressionMethod::DEFLATE64 => "Deflate64, method 9",
+        CompressionMethod::BZIP2 => "bzip2, method 12",
+        CompressionMethod::LZMA => "LZMA, method 14",
+        CompressionMethod::ZSTD => "Zstandard, method 93",
+        CompressionMethod::XZ => "XZ, method 95",
+        CompressionMethod::AES => "AES encryption, method 99",
+        other => return format!("{other:?}"),
+    };
+    known.into()
 }
 
-impl<R: Read + Seek> Arrays for Loader<'_, R> {
-    fn load(&mut self, path: &str, at: &str) -> Result<Array> {
-        if !self.loaded.insert(path.to_string()) {
-            return Err(invalid(
-                at,
-                format!("the zip entry {path:?} is the array of an earlier key too"),
-            ));
-        }
-        let bytes = self.reader.entry(path, at)?;
-        npy::read(&bytes, &format!("{at} ({path})"))
-    }
-}
-
-struct ZipSink<'a> {
-    name: &'a str,
-    entries: &'a mut Vec<(String, Vec<u8>)>,
-}
-
-impl ArraySink for ZipSink<'_> {
-    fn storage_array(&mut self, out: &mut String, key: &str, shape: &[usize], array: ArrayRef<'_>) {
-        let path = format!("{}_storage_{key}.npy", self.name);
-        json::push_string(out, &path);
-        self.entries.push((path, npy::write(shape, array)));
-    }
-
-    fn axis_array(
-        &mut self,
-        out: &mut String,
-        axis_index: usize,
-        key: &str,
-        shape: &[usize],
-        array: ArrayRef<'_>,
-    ) {
-        let path = format!("{}_axis_{axis_index}_{key}.npy", self.name);
-        json::push_string(out, &path);
-        self.entries.push((path, npy::write(shape, array)));
-    }
-}
-
-/// Fast-path read of `(total_entries, relative_cd_offset)` from a trailing comment-free EOCD (or ZIP64 EOCD).
-/// Returns `Ok(None)` when the archive has a comment, non-standard layout, or is too short, in which case the caller
-/// falls back to scanning the central directory directly.
-fn read_eocd_hint<R: Read + Seek>(reader: &mut R, length: u64) -> Result<Option<(u64, u64)>> {
-    if length < 22 {
+/// The number of entries and the start of the central directory (counted from the start of the archive) that the end
+/// record of a plain archive gives: one without a comment, which would follow the record, and without ZIP64, whose
+/// numbers do not fit in it.
+fn end_record<R: Read + Seek>(reader: &mut R, length: u64) -> Result<Option<(u64, u64)>> {
+    let mut end = [0; 22];
+    if length < end.len() as u64 {
         return Ok(None);
     }
-    reader.seek(SeekFrom::Start(length - 22))?;
-    let mut eocd = [0u8; 22];
-    reader.read_exact(&mut eocd)?;
-    if &eocd[0..4] != b"PK\x05\x06" || u16::from_le_bytes([eocd[20], eocd[21]]) != 0 {
+    reader.seek(SeekFrom::End(-(end.len() as i64)))?;
+    reader.read_exact(&mut end)?;
+    let &[b'P', b'K', 5, 6, _, _, _, _, a, b, c, d, _, _, _, _, s0, s1, s2, s3, 0, 0] = &end else {
         return Ok(None);
-    }
-    let disk_entries = u16::from_le_bytes([eocd[8], eocd[9]]);
-    let total_entries = u16::from_le_bytes([eocd[10], eocd[11]]);
-    let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
-    if disk_entries != u16::MAX && total_entries != u16::MAX && cd_offset != u32::MAX {
-        return Ok((disk_entries == total_entries)
-            .then_some((u64::from(total_entries), u64::from(cd_offset))));
-    }
-    // ZIP64 EOCD locator sits immediately before the 22-byte EOCD.
-    if length < 22 + 20 {
-        return Ok(None);
-    }
-    reader.seek(SeekFrom::Start(length - 42))?;
-    let mut loc = [0u8; 20];
-    reader.read_exact(&mut loc)?;
-    if &loc[0..4] != b"PK\x06\x07" {
-        return Ok(None);
-    }
-    let eocd64_off = u64::from_le_bytes([
-        loc[8], loc[9], loc[10], loc[11], loc[12], loc[13], loc[14], loc[15],
-    ]);
-    if eocd64_off > length.saturating_sub(56) {
-        return Ok(None);
-    }
-    reader.seek(SeekFrom::Start(eocd64_off))?;
-    let mut eocd64 = [0u8; 56];
-    reader.read_exact(&mut eocd64)?;
-    if &eocd64[0..4] != b"PK\x06\x06" {
-        return Ok(None);
-    }
-    let disk_entries = u64::from_le_bytes([
-        eocd64[24], eocd64[25], eocd64[26], eocd64[27], eocd64[28], eocd64[29], eocd64[30],
-        eocd64[31],
-    ]);
-    let total_entries = u64::from_le_bytes([
-        eocd64[32], eocd64[33], eocd64[34], eocd64[35], eocd64[36], eocd64[37], eocd64[38],
-        eocd64[39],
-    ]);
-    let cd_offset = u64::from_le_bytes([
-        eocd64[48], eocd64[49], eocd64[50], eocd64[51], eocd64[52], eocd64[53], eocd64[54],
-        eocd64[55],
-    ]);
-    Ok((disk_entries == total_entries).then_some((total_entries, cd_offset)))
+    };
+    let (on_this_disk, entries) = (u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d]));
+    let start = u32::from_le_bytes([s0, s1, s2, s3]);
+    let plain = on_this_disk == entries && entries != u16::MAX && start != u32::MAX;
+    Ok(plain.then_some((entries.into(), start.into())))
 }
 
-/// Scans the central directory from `cd_start` and rejects duplicate `.json` entry names.
-fn check_central_directory_duplicate_json<R: Read + Seek>(
-    reader: &mut R,
-    cd_start: u64,
-    length: u64,
-) -> Result<()> {
-    reader.seek(SeekFrom::Start(cd_start))?;
-    let mut seen_json = HashSet::new();
-    let mut pos = cd_start;
-    while pos.saturating_add(46) <= length {
-        let mut hdr = [0u8; 46];
-        reader.read_exact(&mut hdr)?;
-        if &hdr[0..4] != b"PK\x01\x02" {
-            break;
+/// Refuses an archive with two entries of one `.json` name, going through its central directory from `start`.
+fn check_json_names_unique<R: Read + Seek>(reader: &mut R, start: u64) -> Result<()> {
+    const HEADER: usize = 46;
+    reader.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(reader);
+    let mut seen = HashSet::new();
+    loop {
+        let mut record = Vec::new();
+        (&mut reader).take(HEADER as u64).read_to_end(&mut record)?;
+        if record.len() < HEADER || !record.starts_with(b"PK\x01\x02") {
+            return Ok(());
         }
-        let flags = u16::from_le_bytes([hdr[8], hdr[9]]);
-        let name_len = u16::from_le_bytes([hdr[28], hdr[29]]) as usize;
-        let extra_len = u16::from_le_bytes([hdr[30], hdr[31]]) as usize;
-        let comment_len = u16::from_le_bytes([hdr[32], hdr[33]]) as usize;
-        let record_tail = (name_len as u64)
-            .saturating_add(extra_len as u64)
-            .saturating_add(comment_len as u64);
-        let next_pos = pos.saturating_add(46).saturating_add(record_tail);
-        if next_pos > length {
-            break;
+        // The name, the extra fields and the comment follow, of these lengths.
+        let length = |at: usize| u64::from(u16::from_le_bytes([record[at], record[at + 1]]));
+        let rest = length(28) + length(30) + length(32);
+        (&mut reader).take(rest).read_to_end(&mut record)?;
+        // The zip crate has read the records that the archive counts: this one, which it cannot, is beyond them.
+        let Ok(name) = entry_name(record) else {
+            return Ok(());
+        };
+        if name.ends_with(".json") && !seen.insert(name.clone()) {
+            let reason = format!("the zip entry {name:?} appears more than once");
+            return Err(invalid(name, reason));
         }
-        let mut name_raw = vec![0u8; name_len];
-        reader.read_exact(&mut name_raw)?;
-        let mut extra = vec![0u8; extra_len];
-        if extra_len > 0 {
-            reader.read_exact(&mut extra)?;
-        }
-        if comment_len > 0 {
-            reader.seek(SeekFrom::Current(comment_len as i64))?;
-        }
-        let entry_name = decode_zip_name(&name_raw, flags & (1 << 11) != 0, &extra);
-        if entry_name.ends_with(".json") && !seen_json.insert(entry_name.clone()) {
-            return Err(invalid(
-                &entry_name,
-                format!("the zip entry {entry_name:?} appears more than once"),
-            ));
-        }
-        pos = next_pos;
     }
-    Ok(())
 }
 
-/// Decodes a ZIP central-directory entry name matching the `zip` crate (Info-ZIP Unicode Path extra field `0x7075`,
-/// UTF-8 flag bit 11, or CP437).
-fn decode_zip_name(raw: &[u8], is_utf8: bool, extra: &[u8]) -> String {
-    if let Some(unicode) = unicode_path_extra(raw, extra) {
-        return unicode;
-    }
-    if is_utf8 || raw.is_ascii() {
-        return String::from_utf8_lossy(raw).into_owned();
-    }
-    raw.iter()
-        .map(|&b| {
-            if b < 0x80 {
-                b as char
-            } else {
-                CP437[(b - 0x80) as usize]
-            }
-        })
-        .collect()
+/// The name of an entry from its record in the central directory. How it is encoded (UTF-8, CP437, or a Unicode path
+/// in an extra field) is the zip crate's to know: it reads an archive of nothing but this record.
+fn entry_name(mut record: Vec<u8>) -> Result<String> {
+    let size = record.len() as u32;
+    record.extend_from_slice(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+    record.extend_from_slice(&size.to_le_bytes());
+    record.extend_from_slice(&[0; 6]);
+    let archive = ZipArchive::new(Cursor::new(record))?;
+    let name = archive.name_for_index(0).unwrap_or_default();
+    Ok(name.to_string())
 }
-
-/// Extracts a valid Info-ZIP Unicode Path extra field (`0x7075`) if present and its CRC32 matches `raw`.
-fn unicode_path_extra(raw: &[u8], extra: &[u8]) -> Option<String> {
-    let mut i = 0;
-    while i + 4 <= extra.len() {
-        let id = u16::from_le_bytes([extra[i], extra[i + 1]]);
-        let len = u16::from_le_bytes([extra[i + 2], extra[i + 3]]) as usize;
-        let start = i + 4;
-        let end = start.checked_add(len)?;
-        if end > extra.len() {
-            return None;
-        }
-        if id == 0x7075 && len >= 5 && extra[start] == 1 {
-            let expected_crc = u32::from_le_bytes([
-                extra[start + 1],
-                extra[start + 2],
-                extra[start + 3],
-                extra[start + 4],
-            ]);
-            if crc32_ieee(raw) == expected_crc {
-                return String::from_utf8(extra[start + 5..end].to_vec()).ok();
-            }
-        }
-        i = end;
-    }
-    None
-}
-
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-/// IBM PC Code Page 437 upper half (0x80..=0xFF).
-#[rustfmt::skip]
-const CP437: [char; 128] = [
-    '\u{00c7}', '\u{00fc}', '\u{00e9}', '\u{00e2}', '\u{00e4}', '\u{00e0}', '\u{00e5}', '\u{00e7}',
-    '\u{00ea}', '\u{00eb}', '\u{00e8}', '\u{00ef}', '\u{00ee}', '\u{00ec}', '\u{00c4}', '\u{00c5}',
-    '\u{00c9}', '\u{00e6}', '\u{00c6}', '\u{00f4}', '\u{00f6}', '\u{00f2}', '\u{00fb}', '\u{00f9}',
-    '\u{00ff}', '\u{00d6}', '\u{00dc}', '\u{00a2}', '\u{00a3}', '\u{00a5}', '\u{20a7}', '\u{0192}',
-    '\u{00e1}', '\u{00ed}', '\u{00f3}', '\u{00fa}', '\u{00f1}', '\u{00d1}', '\u{00aa}', '\u{00ba}',
-    '\u{00bf}', '\u{2310}', '\u{00ac}', '\u{00bd}', '\u{00bc}', '\u{00a1}', '\u{00ab}', '\u{00bb}',
-    '\u{2591}', '\u{2592}', '\u{2593}', '\u{2502}', '\u{2524}', '\u{2561}', '\u{2562}', '\u{2556}',
-    '\u{2555}', '\u{2563}', '\u{2551}', '\u{2557}', '\u{255d}', '\u{255c}', '\u{255b}', '\u{2510}',
-    '\u{2514}', '\u{2534}', '\u{252c}', '\u{251c}', '\u{2500}', '\u{253c}', '\u{255e}', '\u{255f}',
-    '\u{255a}', '\u{2554}', '\u{2569}', '\u{2566}', '\u{2560}', '\u{2550}', '\u{256c}', '\u{2567}',
-    '\u{2568}', '\u{2564}', '\u{2565}', '\u{2559}', '\u{2558}', '\u{2552}', '\u{2553}', '\u{256b}',
-    '\u{256a}', '\u{2518}', '\u{250c}', '\u{2588}', '\u{2584}', '\u{258c}', '\u{2590}', '\u{2580}',
-    '\u{03b1}', '\u{00df}', '\u{0393}', '\u{03c0}', '\u{03a3}', '\u{03c3}', '\u{00b5}', '\u{03c4}',
-    '\u{03a6}', '\u{0398}', '\u{03a9}', '\u{03b4}', '\u{221e}', '\u{03c6}', '\u{03b5}', '\u{2229}',
-    '\u{2261}', '\u{00b1}', '\u{2265}', '\u{2264}', '\u{2320}', '\u{2321}', '\u{00f7}', '\u{2248}',
-    '\u{00b0}', '\u{2219}', '\u{00b7}', '\u{221a}', '\u{207f}', '\u{00b2}', '\u{25a0}', '\u{00a0}',
-];
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use super::*;
     use crate::axis::Axis;
     use crate::storage::Storage;
@@ -696,7 +483,7 @@ mod tests {
             .into_inner();
         let mut cursor = Cursor::new(&bytes);
         let len = bytes.len() as u64;
-        let hint = read_eocd_hint(&mut cursor, len).unwrap();
+        let hint = end_record(&mut cursor, len).unwrap();
         let zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
         assert_eq!(
             hint,
@@ -704,32 +491,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn crc32_ieee_matches_standard_check_value() {
-        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+    /// A central directory record of this name, with these flags and extra fields.
+    fn record(name: &[u8], flags: u16, extra: &[u8]) -> Vec<u8> {
+        let mut record = vec![0; 46];
+        record[..4].copy_from_slice(b"PK\x01\x02");
+        record[8..10].copy_from_slice(&flags.to_le_bytes());
+        record[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        record[30..32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        [&record, name, extra].concat()
     }
 
     #[test]
-    fn decode_zip_name_handles_utf8_cp437_and_unicode_extra() {
-        assert_eq!(decode_zip_name(b"h.json", false, &[]), "h.json");
+    fn entry_names_are_decoded_as_utf8_cp437_and_unicode_extra() {
+        const UTF8: u16 = 1 << 11;
+        let name = |raw: &[u8], flags, extra: &[u8]| entry_name(record(raw, flags, extra)).unwrap();
+        assert_eq!(name(b"h.json", 0, &[]), "h.json");
         assert_eq!(
-            decode_zip_name("caf\u{00e9}.json".as_bytes(), true, &[]),
+            name("caf\u{00e9}.json".as_bytes(), UTF8, &[]),
             "caf\u{00e9}.json"
         );
         // CP437 0x82 = 'é'
         assert_eq!(
-            decode_zip_name(&[b'a', 0x82, b'.', b'j', b's', b'o', b'n'], false, &[]),
+            name(&[b'a', 0x82, b'.', b'j', b's', b'o', b'n'], 0, &[]),
             "a\u{00e9}.json"
         );
-        // Info-ZIP Unicode Path Extra Field (0x7075)
-        let raw = b"fallback.json";
+        // Info-ZIP Unicode Path Extra Field (0x7075): version 1, the CRC32 of the raw name, the name.
         let unicode = "unicod\u{00e9}.json";
         let mut extra = Vec::new();
         extra.extend_from_slice(&0x7075u16.to_le_bytes());
         extra.extend_from_slice(&((5 + unicode.len()) as u16).to_le_bytes());
         extra.push(1);
-        extra.extend_from_slice(&crc32_ieee(raw).to_le_bytes());
+        extra.extend_from_slice(&0xcbf4_3926u32.to_le_bytes());
         extra.extend_from_slice(unicode.as_bytes());
-        assert_eq!(decode_zip_name(raw, false, &extra), unicode);
+        assert_eq!(name(b"123456789", 0, &extra), unicode);
     }
 }

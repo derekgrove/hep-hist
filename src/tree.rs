@@ -1,6 +1,6 @@
 //! JSON text read into a tree whose rectangular nested lists of numbers are each one array (8 bytes a number,
-//! whatever the nesting), with Python's `NaN`, `Infinity` and `-Infinity` read as numbers. `serde_json` parses the text; this module only chooses what it
-//! builds.
+//! whatever the nesting), with Python's `NaN`, `Infinity` and `-Infinity` read as numbers. `serde_json` parses the
+//! text; this module only chooses what it builds.
 //!
 //! `serde_json` refuses the three words, so they are replaced, outside strings, by an empty object padded with
 //! spaces to the same length (`NaN` by `{} `), which keeps the line and column of a later syntax error. A file can
@@ -19,6 +19,7 @@ use std::io::{BufReader, Read};
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 
 use crate::array::{integer, Array, Numbers};
+use crate::storage::ArrayRef;
 
 /// A JSON value. Nested lists of numbers that are rectangular (every list at a depth of the same length, the
 /// numbers all at the same depth) are one `Array`, of integers if all are integers (or none is there), otherwise
@@ -52,20 +53,34 @@ impl Node {
         }
     }
 
-    pub(crate) fn as_str(&self) -> Option<&str> {
+    /// The elements of a list; any other value is given back.
+    pub(crate) fn into_elements(self) -> Result<Box<dyn ExactSizeIterator<Item = Node>>, Node> {
         match self {
-            Node::Str(s) => Some(s),
-            _ => None,
+            Node::List(list) => Ok(Box::new(list.into_iter())),
+            Node::Array(array) => Ok(Box::new(array.into_elements())),
+            other => Err(other),
         }
     }
+}
 
-    /// The number of elements of a list.
-    pub(crate) fn list_len(&self) -> Option<usize> {
-        match self {
-            Node::Array(a) => Some(a.shape[0]),
-            Node::List(v) => Some(v.len()),
-            _ => None,
-        }
+impl Array {
+    /// The elements along the first axis, of which there must be one: numbers, or arrays of the other axes.
+    fn into_elements(self) -> impl ExactSizeIterator<Item = Node> {
+        let shape = self.shape[1..].to_vec();
+        let size: usize = shape.iter().product();
+        (0..self.shape[0]).map(move |k| match (&self.numbers, shape.is_empty()) {
+            (Numbers::Int(v), true) => Node::Int(v[k]),
+            (Numbers::Float(v), true) => Node::Float(v[k]),
+            (numbers, false) => {
+                let range = k * size..(k + 1) * size;
+                let numbers = match numbers {
+                    Numbers::Int(v) => Numbers::Int(v[range].to_vec()),
+                    Numbers::Float(v) => Numbers::Float(v[range].to_vec()),
+                };
+                let shape = shape.clone();
+                Node::Array(Box::new(Array { shape, numbers }))
+            }
+        })
     }
 }
 
@@ -104,7 +119,19 @@ const WORDS: [(&[u8], Empty); 3] = [
 
 /// Parses JSON text that may hold `NaN`, `Infinity` and `-Infinity` outside strings.
 pub(crate) fn parse(text: &str) -> serde_json::Result<Node> {
+    fn read<'a, R: serde_json::de::Read<'a>>(
+        mut de: serde_json::Deserializer<R>,
+        empties: &RefCell<VecDeque<Empty>>,
+    ) -> serde_json::Result<Node> {
+        let node = Seed { empties }.deserialize(&mut de)?;
+        de.end()?;
+        Ok(node)
+    }
     let empties = RefCell::new(VecDeque::new());
+    if !text.contains("NaN") && !text.contains("Infinity") {
+        // Nothing to replace, and `serde_json` is faster on the text itself.
+        return read(serde_json::Deserializer::from_str(text), &empties);
+    }
     let reader = Replace {
         bytes: text.as_bytes(),
         i: 0,
@@ -113,10 +140,8 @@ pub(crate) fn parse(text: &str) -> serde_json::Result<Node> {
         word: 0..0,
         empties: &empties,
     };
-    let mut de = serde_json::Deserializer::from_reader(BufReader::with_capacity(8192, reader));
-    let node = Seed { empties: &empties }.deserialize(&mut de)?;
-    de.end()?;
-    Ok(node)
+    let reader = BufReader::with_capacity(8192, reader);
+    read(serde_json::Deserializer::from_reader(reader), &empties)
 }
 
 /// The text with the non-finite words replaced outside strings, noting what each empty object stands for.
@@ -194,119 +219,96 @@ impl<'de> DeserializeSeed<'de> for Seed<'_> {
     }
 }
 
-/// The elements of a list so far: rectangular pieces of one shape (numbers have the shape `[]`), or anything.
-enum Elements {
-    None,
-    Pieces {
-        shape: Vec<usize>,
-        count: usize,
-        numbers: Numbers,
-        /// Cached: for `Int`, known to hold an integer that rounds in `f64`; for `Float`, known to hold a non-integer.
-        known_inexact: bool,
-        known_non_int: bool,
-    },
-    List(Vec<Node>),
+/// A list while its elements all have one shape (`[]` for numbers): how many there are, and their numbers.
+struct Rows {
+    count: usize,
+    shape: Vec<usize>,
+    numbers: Numbers,
+    /// Some number is not an integer, or not one of `i64`.
+    fraction: bool,
+    /// Some number is `-0.0`, which no integer is.
+    negative_zero: bool,
+    /// Some integer is beyond 2^53 and not a number `f64` holds.
+    inexact: bool,
 }
 
-/// A number or a rectangular array as a shape and its numbers.
-fn piece(node: Node) -> Result<(Vec<usize>, Numbers), Node> {
-    match node {
-        Node::Int(i) => Ok((vec![], Numbers::Int(vec![i]))),
-        Node::Float(x) => Ok((vec![], Numbers::Float(vec![x]))),
-        Node::Array(a) => Ok((a.shape, a.numbers)),
-        other => Err(other),
-    }
-}
-
-fn is_neg_zero(x: f64) -> bool {
-    x.to_bits() == (-0.0_f64).to_bits()
-}
-
-fn has_inexact_int(v: &[i64]) -> bool {
-    v.iter().any(|&i| (i as f64) as i128 != i as i128)
-}
-
-/// `more` after `numbers`, keeping exact integers when a float slice is all integral and converting would lose
-/// precision (or drop no `-0.0`), and otherwise promoting to floating-point numbers.
-fn append(
-    numbers: &mut Numbers,
-    more: Numbers,
-    known_inexact: &mut bool,
-    known_non_int: &mut bool,
-) {
-    match (&mut *numbers, more) {
-        (Numbers::Int(a), Numbers::Int(b)) => a.extend(b),
-        (Numbers::Float(a), Numbers::Float(b)) => a.extend(b),
-        (Numbers::Float(a), Numbers::Int(b)) => {
-            if !*known_non_int && has_inexact_int(&b) {
-                if a.iter().all(|&x| integer(x).is_some()) {
-                    let mut v: Vec<i64> = a.iter().filter_map(|&x| integer(x)).collect();
-                    v.extend(b);
-                    *numbers = Numbers::Int(v);
-                    *known_inexact = true;
-                    *known_non_int = false;
-                } else {
-                    *known_non_int = true;
-                    a.extend(b.into_iter().map(|i| i as f64));
-                }
-            } else {
-                a.extend(b.into_iter().map(|i| i as f64));
-            }
-        }
-        (Numbers::Int(a), Numbers::Float(b)) => {
-            if b.iter().all(|&x| integer(x).is_some()) {
-                if !b.iter().any(|&x| is_neg_zero(x)) {
-                    a.extend(b.into_iter().filter_map(integer));
-                } else if *known_inexact || has_inexact_int(a) {
-                    *known_inexact = true;
-                    a.extend(b.into_iter().filter_map(integer));
-                } else {
-                    let mut v: Vec<f64> = a.iter().map(|&i| i as f64).collect();
-                    v.extend(b);
-                    *numbers = Numbers::Float(v);
-                    *known_inexact = false;
-                    *known_non_int = false;
-                }
-            } else {
-                let mut v: Vec<f64> = a.iter().map(|&i| i as f64).collect();
-                v.extend(b);
-                *numbers = Numbers::Float(v);
-                *known_inexact = false;
-                *known_non_int = true;
-            }
+impl Rows {
+    fn new() -> Self {
+        Rows {
+            count: 0,
+            shape: vec![],
+            numbers: Numbers::Int(vec![]),
+            fraction: false,
+            negative_zero: false,
+            inexact: false,
         }
     }
-}
 
-/// `count` pieces of one shape as nodes again, when the list holding them turns out not to be rectangular.
-fn split(shape: &[usize], count: usize, numbers: &Numbers) -> Vec<Node> {
-    let size = match numbers {
-        Numbers::Int(v) => v.len() / count,
-        Numbers::Float(v) => v.len() / count,
-    };
-    (0..count)
-        .map(|k| {
-            let numbers = match numbers {
-                Numbers::Int(v) => Numbers::Int(v[k * size..(k + 1) * size].to_vec()),
-                Numbers::Float(v) => Numbers::Float(v[k * size..(k + 1) * size].to_vec()),
+    /// Adds an element, unless it is not a number or array of the shape of those before.
+    fn push(&mut self, element: &Node) -> bool {
+        let (shape, more): (&[usize], _) = match element {
+            Node::Int(i) => (&[], ArrayRef::Int(std::slice::from_ref(i))),
+            Node::Float(x) => (&[], ArrayRef::Float(std::slice::from_ref(x))),
+            Node::Array(a) => (&a.shape, a.numbers.as_ref()),
+            _ => return false,
+        };
+        if self.count == 0 {
+            self.shape = shape.to_vec();
+            if let ArrayRef::Float(_) = more {
+                self.numbers = Numbers::Float(vec![]);
+            }
+        } else if self.shape != shape {
+            return false;
+        }
+        self.count += 1;
+        match more {
+            ArrayRef::Int(more) => {
+                self.inexact |= more.iter().any(|&i| (i as f64) as i128 != i as i128);
+            }
+            ArrayRef::Float(more) => {
+                for x in more {
+                    self.fraction |= integer(*x).is_none();
+                    self.negative_zero |= x.to_bits() == (-0.0_f64).to_bits();
+                }
+            }
+        }
+        match (&mut self.numbers, more) {
+            (Numbers::Int(numbers), ArrayRef::Int(more)) => numbers.extend_from_slice(more),
+            (Numbers::Float(numbers), ArrayRef::Float(more)) => numbers.extend_from_slice(more),
+            _ => self.push_mixed(more),
+        }
+        true
+    }
+
+    /// Adds numbers of the other kind than those before. All become integers when each of them is one, so that none
+    /// is rounded, but for the sake of a `-0.0` only if some would be; otherwise they become floating-point numbers.
+    fn push_mixed(&mut self, more: ArrayRef<'_>) {
+        let numbers = std::mem::replace(&mut self.numbers, Numbers::Int(vec![]));
+        self.numbers = if !self.fraction && (self.inexact || !self.negative_zero) {
+            let mut all = match numbers {
+                Numbers::Int(v) => v,
+                Numbers::Float(v) => v.into_iter().map(|x| x as i64).collect(),
             };
-            match (shape.is_empty(), numbers) {
-                (true, Numbers::Int(v)) => Node::Int(v[0]),
-                (true, Numbers::Float(v)) => Node::Float(v[0]),
-                (false, numbers) => Node::Array(Box::new(Array {
-                    shape: shape.to_vec(),
-                    numbers,
-                })),
+            match more {
+                ArrayRef::Int(v) => all.extend(v),
+                ArrayRef::Float(v) => all.extend(v.iter().map(|&x| x as i64)),
             }
-        })
-        .collect()
-}
+            Numbers::Int(all)
+        } else {
+            let mut all = numbers.into_f64();
+            match more {
+                ArrayRef::Int(v) => all.extend(v.iter().map(|&i| i as f64)),
+                ArrayRef::Float(v) => all.extend(v),
+            }
+            Numbers::Float(all)
+        };
+    }
 
-/// A node again from a piece.
-fn unpiece(piece: Result<(Vec<usize>, Numbers), Node>) -> Node {
-    match piece {
-        Ok((shape, numbers)) => split(&shape, 1, &numbers).remove(0),
-        Err(node) => node,
+    fn into_array(self) -> Array {
+        Array {
+            shape: [&[self.count], self.shape.as_slice()].concat(),
+            numbers: self.numbers,
+        }
     }
 }
 
@@ -346,134 +348,51 @@ impl<'de> Visitor<'de> for Seed<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Node, A::Error> {
-        let mut elements = Elements::None;
+        let mut rows = Rows::new();
         while let Some(node) = seq.next_element_seed(self)? {
-            elements = match (elements, piece(node)) {
-                (Elements::None, Ok((shape, numbers))) => Elements::Pieces {
-                    shape,
-                    count: 1,
-                    numbers,
-                    known_inexact: false,
-                    known_non_int: false,
-                },
-                (
-                    Elements::Pieces {
-                        shape,
-                        count,
-                        mut numbers,
-                        mut known_inexact,
-                        mut known_non_int,
-                    },
-                    Ok((s, more)),
-                ) if s == shape => {
-                    append(&mut numbers, more, &mut known_inexact, &mut known_non_int);
-                    Elements::Pieces {
-                        shape,
-                        count: count + 1,
-                        numbers,
-                        known_inexact,
-                        known_non_int,
-                    }
+            if !rows.push(&node) {
+                let mut list: Vec<Node> = rows.into_array().into_elements().collect();
+                list.push(node);
+                while let Some(node) = seq.next_element_seed(self)? {
+                    list.push(node);
                 }
-                (
-                    Elements::Pieces {
-                        shape,
-                        count,
-                        numbers,
-                        ..
-                    },
-                    other,
-                ) => {
-                    let mut list = split(&shape, count, &numbers);
-                    list.push(unpiece(other));
-                    Elements::List(list)
-                }
-                (Elements::None, Err(node)) => Elements::List(vec![node]),
-                (Elements::List(mut list), other) => {
-                    list.push(unpiece(other));
-                    Elements::List(list)
-                }
-            };
-        }
-        Ok(match elements {
-            Elements::None => Node::Array(Box::new(Array {
-                shape: vec![0],
-                numbers: Numbers::Int(vec![]),
-            })),
-            Elements::Pieces {
-                mut shape,
-                count,
-                numbers,
-                ..
-            } => {
-                shape.insert(0, count);
-                Node::Array(Box::new(Array { shape, numbers }))
+                return Ok(Node::List(list));
             }
-            Elements::List(list) => Node::List(list),
-        })
+        }
+        Ok(Node::Array(Box::new(rows.into_array())))
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
-        let Some(first) = map.next_key::<String>()? else {
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Node, A::Error> {
+        let mut map = BTreeMap::new();
+        while let Some(key) = entries.next_key::<String>()? {
+            map.insert(key, entries.next_value_seed(self)?);
+        }
+        if map.is_empty() {
             return match self.empties.borrow_mut().pop_front() {
-                Some(Empty::Object) => Ok(Node::Map(BTreeMap::new())),
+                // A text without words to replace has none noted.
+                Some(Empty::Object) | None => Ok(Node::Map(map)),
                 Some(Empty::NaN) => Ok(Node::Float(f64::NAN)),
                 Some(Empty::Infinity) => Ok(Node::Float(f64::INFINITY)),
                 Some(Empty::NegInfinity) => Ok(Node::Float(f64::NEG_INFINITY)),
-                None => Err(A::Error::custom(
-                    "an empty object the scan for NaN did not see",
-                )),
             };
-        };
-        let first_val = map.next_value_seed(self)?;
-        // When another crate in the workspace enables `serde_json/arbitrary_precision`, Cargo feature
-        // unification makes `serde_json` emit every JSON number to `deserialize_any` as a 1-entry map
-        // `{"$serde_json::private::Number": "<raw>"}`. Decode it identically to normal numbers.
-        if first == "$serde_json::private::Number" {
-            if let Some(next_key) = map.next_key::<String>()? {
-                let mut out = BTreeMap::new();
-                out.insert(first, first_val);
-                out.insert(next_key, map.next_value_seed(self)?);
-                while let Some(key) = map.next_key::<String>()? {
-                    let value = map.next_value_seed(self)?;
-                    out.insert(key, value);
-                }
-                return Ok(Node::Map(out));
-            }
-            if let Node::Str(ref raw) = first_val {
-                return parse_arbitrary_number::<A::Error>(raw);
-            }
-            let mut out = BTreeMap::new();
-            out.insert(first, first_val);
-            return Ok(Node::Map(out));
         }
-        let mut out = BTreeMap::new();
-        out.insert(first, first_val);
-        while let Some(key) = map.next_key::<String>()? {
-            let value = map.next_value_seed(self)?;
-            out.insert(key, value);
+        // When another crate in the workspace enables `serde_json/arbitrary_precision`, Cargo feature unification
+        // makes `serde_json` give every JSON number to `deserialize_any` as this map of one entry, its text.
+        match map.get("$serde_json::private::Number") {
+            Some(Node::Str(raw)) if map.len() == 1 => number(raw).map_err(A::Error::custom),
+            _ => Ok(Node::Map(map)),
         }
-        Ok(Node::Map(out))
     }
 }
 
-/// Decodes a raw JSON number token emitted by `serde_json/arbitrary_precision` identically to
-/// `serde_json`'s `float_roundtrip` mode: integer without fraction/exponent (and not `-0`) -> `Int`
-/// if it fits `i64`, otherwise exact nearest finite `f64` -> `Float`.
-fn parse_arbitrary_number<E: serde::de::Error>(raw: &str) -> Result<Node, E> {
-    if raw == "-0" {
-        return Ok(Node::Float(-0.0));
+/// The text of a JSON number, read as `serde_json` reads it with `float_roundtrip`: without a fraction or exponent
+/// (and not `-0`) an integer if it fits `i64`, otherwise the nearest `f64`, which must be finite.
+fn number(raw: &str) -> Result<Node, &'static str> {
+    match (raw.parse::<i64>(), raw.parse::<f64>()) {
+        (Ok(i), _) if raw != "-0" => Ok(Node::Int(i)),
+        (_, Ok(x)) if x.is_finite() => Ok(Node::Float(x)),
+        _ => Err("number out of range"),
     }
-    if !raw.contains(['.', 'e', 'E']) {
-        if let Ok(i) = raw.parse::<i64>() {
-            return Ok(Node::Int(i));
-        }
-    }
-    let f: f64 = raw.parse().map_err(E::custom)?;
-    if !f.is_finite() {
-        return Err(E::custom("number out of range"));
-    }
-    Ok(Node::Float(f))
 }
 
 #[cfg(test)]

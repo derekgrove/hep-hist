@@ -63,11 +63,8 @@ impl MetadataValue {
     /// Bit-exact equality: all `NaN` floats compare equal and non-NaN floats are compared by `to_bits()`.
     pub fn eq_bits(&self, other: &Self) -> bool {
         match (self, other) {
-            (MetadataValue::String(a), MetadataValue::String(b)) => a == b,
-            (MetadataValue::Integer(a), MetadataValue::Integer(b)) => a == b,
             (MetadataValue::Float(a), MetadataValue::Float(b)) => f64_eq_bits(*a, *b),
-            (MetadataValue::Bool(a), MetadataValue::Bool(b)) => a == b,
-            _ => false,
+            _ => self == other,
         }
     }
 }
@@ -83,52 +80,25 @@ impl fmt::Display for MetadataValue {
     }
 }
 
-impl From<&str> for MetadataValue {
-    fn from(s: &str) -> Self {
-        MetadataValue::String(s.to_string())
-    }
+macro_rules! metadata_value_from {
+    ($($from:ty => $variant:ident),+ $(,)?) => {$(
+        impl From<$from> for MetadataValue {
+            fn from(value: $from) -> Self {
+                MetadataValue::$variant(value.into())
+            }
+        }
+    )+};
 }
 
-impl From<String> for MetadataValue {
-    fn from(s: String) -> Self {
-        MetadataValue::String(s)
-    }
-}
-
-impl From<i32> for MetadataValue {
-    fn from(v: i32) -> Self {
-        MetadataValue::Integer(i64::from(v))
-    }
-}
-
-impl From<u32> for MetadataValue {
-    fn from(v: u32) -> Self {
-        MetadataValue::Integer(i64::from(v))
-    }
-}
-
-impl From<i64> for MetadataValue {
-    fn from(v: i64) -> Self {
-        MetadataValue::Integer(v)
-    }
-}
-
-impl From<f32> for MetadataValue {
-    fn from(v: f32) -> Self {
-        MetadataValue::Float(f64::from(v))
-    }
-}
-
-impl From<f64> for MetadataValue {
-    fn from(v: f64) -> Self {
-        MetadataValue::Float(v)
-    }
-}
-
-impl From<bool> for MetadataValue {
-    fn from(v: bool) -> Self {
-        MetadataValue::Bool(v)
-    }
+metadata_value_from! {
+    &str => String,
+    String => String,
+    i32 => Integer,
+    u32 => Integer,
+    i64 => Integer,
+    f32 => Float,
+    f64 => Float,
+    bool => Bool,
 }
 
 /// A `metadata` map. hist keeps a histogram's and each axis's `name` and `label` here.
@@ -137,22 +107,38 @@ pub type Metadata = BTreeMap<String, MetadataValue>;
 /// A `writer_info` map: per library (`boost-histogram`, `hist`, `hep-hist`), that library's own metadata.
 pub type WriterInfo = BTreeMap<String, Metadata>;
 
-/// The schema's `patternProperties: {".+": ...}` with `additionalProperties: false`: every key is non-empty.
-pub(crate) fn check_metadata(metadata: &Metadata, at: &str) -> Result<()> {
-    if metadata.contains_key("") {
-        return Err(invalid(at, "a metadata key is empty"));
-    }
-    Ok(())
+/// The string under `key`, if there is one.
+pub(crate) fn text<'a>(metadata: &'a Metadata, key: &str) -> Option<&'a str> {
+    metadata.get(key).and_then(MetadataValue::as_str)
 }
 
-pub(crate) fn check_writer_info(info: &WriterInfo, at: &str) -> Result<()> {
+/// Sets `info[library][key] = value`.
+pub(crate) fn set_info(
+    info: &mut WriterInfo,
+    library: &str,
+    key: &str,
+    value: impl Into<MetadataValue>,
+) {
+    let library = info.entry(library.to_string()).or_default();
+    library.insert(key.to_string(), value.into());
+}
+
+/// The schema's `patternProperties: {".+": ...}` with `additionalProperties: false`: every key is non-empty.
+pub(crate) fn check_keys(metadata: &Metadata, info: &WriterInfo) -> Result<()> {
+    let nameless = "a metadata key is empty";
+    if metadata.contains_key("") {
+        return Err(invalid("metadata", nameless));
+    }
     if info.contains_key("") {
-        return Err(invalid(at, "a writer_info library name is empty"));
+        return Err(invalid(
+            "writer_info",
+            "a writer_info library name is empty",
+        ));
     }
-    for (library, metadata) in info {
-        check_metadata(metadata, &join(at, library))?;
+    match info.iter().find(|(_, m)| m.contains_key("")) {
+        Some((library, _)) => Err(invalid(join("writer_info", library), nameless)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) fn metadata_eq_bits(a: &Metadata, b: &Metadata) -> bool {

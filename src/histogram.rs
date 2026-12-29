@@ -1,12 +1,13 @@
 //! A histogram: axes, storage, metadata and writer information, as one UHI histogram holds them.
 
+use crate::array::{cell_count, row_major, walk};
 use crate::axis::Axis;
 use crate::error::{invalid, join, Result};
 use crate::metadata::{
-    check_metadata, check_writer_info, metadata_eq_bits, writer_info_eq_bits, Metadata,
-    MetadataValue, WriterInfo,
+    check_keys, metadata_eq_bits, set_info, text, writer_info_eq_bits, Metadata, MetadataValue,
+    WriterInfo,
 };
-use crate::storage::{Storage, StorageType};
+use crate::storage::{deviations, weighted_denominator, ArrayMut, ArrayRef, Storage, StorageType};
 
 /// The most cells (flow bins included) a histogram may have: 2^28, so 2 GiB for one `f64` array. A file whose
 /// axes describe more is refused before its storage is read. It is also the most numbers the sparse storages of
@@ -38,24 +39,20 @@ impl Histogram {
     /// and its version (`{"hep-hist": {"version": "0.3.0"}}`), as the specification asks of a library that
     /// creates a histogram.
     pub fn new(axes: Vec<Axis>, storage: Storage) -> Result<Histogram> {
-        let mut writer_info = WriterInfo::new();
-        writer_info
-            .entry(WRITER.to_string())
-            .or_default()
-            .insert("version".into(), env!("CARGO_PKG_VERSION").into());
         let h = Histogram {
             axes,
             storage,
             metadata: Metadata::new(),
-            writer_info,
-        };
+            writer_info: WriterInfo::new(),
+        }
+        .with_writer_info(WRITER, "version", env!("CARGO_PKG_VERSION"));
         h.validate()?;
         Ok(h)
     }
 
     /// A histogram of these axes with every cell zero (as `Storage::zeros`).
     pub fn zeros(axes: Vec<Axis>, storage_type: StorageType) -> Result<Histogram> {
-        let cells = cell_count(&axes, true).ok_or_else(|| too_many("axes", &axes))?;
+        let cells = checked_cells("axes", &axes)?;
         Histogram::new(axes, Storage::zeros(storage_type, cells))
     }
 
@@ -72,21 +69,18 @@ impl Histogram {
         key: &str,
         value: impl Into<MetadataValue>,
     ) -> Self {
-        self.writer_info
-            .entry(library.to_string())
-            .or_default()
-            .insert(key.to_string(), value.into());
+        set_info(&mut self.writer_info, library, key, value);
         self
     }
 
     /// The `metadata["name"]` string, if present.
     pub fn name(&self) -> Option<&str> {
-        self.metadata.get("name").and_then(MetadataValue::as_str)
+        text(&self.metadata, "name")
     }
 
     /// The `metadata["label"]` string, if present.
     pub fn label(&self) -> Option<&str> {
-        self.metadata.get("label").and_then(MetadataValue::as_str)
+        text(&self.metadata, "label")
     }
 
     /// Checks every axis (`Axis::validate`), the number of axes (at most `MAX_AXES`) and of cells (at most
@@ -99,9 +93,9 @@ impl Histogram {
             ));
         }
         for (i, axis) in self.axes.iter().enumerate() {
-            axis.validate(&format!("axes[{i}]"))?;
+            axis.check().map_err(|e| e.within(&format!("axes[{i}]")))?;
         }
-        let cells = cell_count(&self.axes, true).ok_or_else(|| too_many("axes", &self.axes))?;
+        let cells = checked_cells("axes", &self.axes)?;
         for (key, array) in self.storage.arrays() {
             if array.len() != cells {
                 return Err(invalid(
@@ -114,8 +108,7 @@ impl Histogram {
                 ));
             }
         }
-        check_metadata(&self.metadata, "metadata")?;
-        check_writer_info(&self.writer_info, "writer_info")
+        check_keys(&self.metadata, &self.writer_info)
     }
 
     /// The length along each axis: with `flow`, of the storage (the bins and the flow bins each axis has),
@@ -130,13 +123,7 @@ impl Histogram {
     /// The number of cells, with or without the flow bins (1 for a histogram without axes; 0 if any axis has length
     /// 0; `usize::MAX` if the product overflows, which `validate` refuses).
     pub fn cells(&self, flow: bool) -> usize {
-        let dims = self.shape(flow);
-        if dims.contains(&0) {
-            return 0;
-        }
-        dims.iter()
-            .try_fold(1usize, |n, &d| n.checked_mul(d))
-            .unwrap_or(usize::MAX)
+        cell_count(&self.shape(flow))
     }
 
     /// The position in the storage arrays of the cell at `index` (one index per axis). With `flow`, 0 is an
@@ -148,12 +135,17 @@ impl Histogram {
         }
         let mut position = 0usize;
         for (axis, &i) in self.axes.iter().zip(index) {
-            let i = if flow {
-                (i < axis.extent()).then_some(i)?
+            let (length, first) = if flow {
+                (axis.extent(), 0)
             } else {
-                (i < axis.bins()).then(|| i + axis.underflow() as usize)?
+                (axis.bins(), axis.underflow() as usize)
             };
-            position = position.checked_mul(axis.extent())?.checked_add(i)?;
+            if i >= length {
+                return None;
+            }
+            position = position
+                .checked_mul(axis.extent())?
+                .checked_add(first + i)?;
         }
         Some(position)
     }
@@ -170,49 +162,39 @@ impl Histogram {
             self.cells(true),
             "one number per cell, flow bins included"
         );
-        if flow {
-            return array.to_vec();
-        }
-        let Some(split) = self
-            .axes
-            .iter()
-            .rposition(|a| a.underflow() || a.overflow())
-        else {
+        let has_flow = |a: &Axis| a.underflow() || a.overflow();
+        let last = self.axes.iter().rposition(has_flow);
+        let (Some(last), false) = (last, flow) else {
             return array.to_vec();
         };
-        let out_cells = self.cells(false);
-        if out_cells == 0 {
+        let bins = self.shape(false);
+        if bins.contains(&0) {
             return Vec::new();
         }
-        let mut strides = vec![1usize; self.axes.len()];
-        for i in (0..self.axes.len() - 1).rev() {
-            strides[i] = strides[i + 1] * self.axes[i + 1].extent();
-        }
-        let mut out = Vec::with_capacity(out_cells);
-        self.select_into(array, &strides, split, 0, 0, &mut out);
+        let strides = row_major(&self.shape(true));
+        let first_bin = |(a, stride): (&Axis, &usize)| a.underflow() as usize * stride;
+        let start = self.axes.iter().zip(&strides).map(first_bin).sum();
+        // From the last axis with flow bins on, the bins are contiguous.
+        let run = bins[last] * strides[last];
+        let mut out = Vec::with_capacity(cell_count(&bins));
+        walk(&bins[..last], &strides[..last], start, &mut |k| {
+            out.extend_from_slice(&array[k..k + run])
+        });
         out
     }
 
-    fn select_into<T: Copy>(
-        &self,
-        array: &[T],
-        strides: &[usize],
-        split: usize,
-        axis: usize,
-        offset: usize,
-        out: &mut Vec<T>,
-    ) {
-        let a = &self.axes[axis];
-        let first = a.underflow() as usize;
-        let stride = strides[axis];
-        if axis == split {
-            let start = offset + first * stride;
-            out.extend_from_slice(&array[start..start + a.bins() * stride]);
-            return;
+    /// The array `key` of the storage as `f64`, if its type has one; what [`Storage::zeros`] gives if it is empty.
+    fn array(&self, key: &str, flow: bool) -> Option<Vec<f64>> {
+        let storage_type = self.storage.storage_type();
+        if self.storage.is_empty() {
+            let has_key = storage_type.keys().contains(&key);
+            return has_key.then(|| vec![storage_type.empty_cell(key); self.cells(flow)]);
         }
-        for i in first..first + a.bins() {
-            self.select_into(array, strides, split, axis + 1, offset + i * stride, out);
-        }
+        let arrays = self.storage.arrays();
+        Some(match arrays.iter().find(|(k, _)| *k == key)?.1 {
+            ArrayRef::Int(a) => self.select(a, flow).iter().map(|&v| v as f64).collect(),
+            ArrayRef::Float(a) => self.select(a, flow),
+        })
     }
 
     /// The values: the counts of an `int` storage (as `f64`), the values of the others (the means of a `mean` or
@@ -222,18 +204,8 @@ impl Histogram {
     ///
     /// If the storage is not [`Storage::Empty`] and its `values` array does not hold `cells(true)` numbers.
     pub fn values(&self, flow: bool) -> Vec<f64> {
-        match &self.storage {
-            Storage::Empty(_) => vec![0.0; self.cells(flow)],
-            Storage::Int { values } => self
-                .select(values, flow)
-                .into_iter()
-                .map(|v| v as f64)
-                .collect(),
-            Storage::Double { values }
-            | Storage::Weighted { values, .. }
-            | Storage::Mean { values, .. }
-            | Storage::WeightedMean { values, .. } => self.select(values, flow),
-        }
+        self.array("values", flow)
+            .expect("every storage type has values")
     }
 
     /// The `variances` array of a `weighted`, `mean` or `weighted_mean` storage (zeros when it is empty, NaN for
@@ -243,16 +215,7 @@ impl Histogram {
     ///
     /// If the storage is not [`Storage::Empty`] and its `variances` array does not hold `cells(true)` numbers.
     pub fn variances(&self, flow: bool) -> Option<Vec<f64>> {
-        match &self.storage {
-            Storage::Empty(StorageType::Int | StorageType::Double)
-            | Storage::Int { .. }
-            | Storage::Double { .. } => None,
-            Storage::Empty(StorageType::WeightedMean) => Some(vec![f64::NAN; self.cells(flow)]),
-            Storage::Empty(_) => Some(vec![0.0; self.cells(flow)]),
-            Storage::Weighted { variances, .. }
-            | Storage::Mean { variances, .. }
-            | Storage::WeightedMean { variances, .. } => Some(self.select(variances, flow)),
-        }
+        self.array("variances", flow)
     }
 
     /// The exact `i64` values of an `int` storage (zeros when it is empty); `None` for other storage types.
@@ -274,11 +237,7 @@ impl Histogram {
     ///
     /// If the storage is [`Storage::Mean`] and its `counts` array does not hold `cells(true)` numbers.
     pub fn counts(&self, flow: bool) -> Option<Vec<f64>> {
-        match &self.storage {
-            Storage::Empty(StorageType::Mean) => Some(vec![0.0; self.cells(flow)]),
-            Storage::Mean { counts, .. } => Some(self.select(counts, flow)),
-            _ => None,
-        }
+        self.array("counts", flow)
     }
 
     /// The `sum_of_weights` array of a `weighted_mean` storage (zeros when it is empty); `None` for other storage
@@ -288,11 +247,7 @@ impl Histogram {
     ///
     /// If the storage is [`Storage::WeightedMean`] and its `sum_of_weights` array does not hold `cells(true)` numbers.
     pub fn sum_of_weights(&self, flow: bool) -> Option<Vec<f64>> {
-        match &self.storage {
-            Storage::Empty(StorageType::WeightedMean) => Some(vec![0.0; self.cells(flow)]),
-            Storage::WeightedMean { sum_of_weights, .. } => Some(self.select(sum_of_weights, flow)),
-            _ => None,
-        }
+        self.array("sum_of_weights", flow)
     }
 
     /// The `sum_of_weights_squared` array of a `weighted_mean` storage (zeros when it is empty); `None` for other
@@ -303,14 +258,7 @@ impl Histogram {
     /// If the storage is [`Storage::WeightedMean`] and its `sum_of_weights_squared` array does not hold `cells(true)`
     /// numbers.
     pub fn sum_of_weights_squared(&self, flow: bool) -> Option<Vec<f64>> {
-        match &self.storage {
-            Storage::Empty(StorageType::WeightedMean) => Some(vec![0.0; self.cells(flow)]),
-            Storage::WeightedMean {
-                sum_of_weights_squared,
-                ..
-            } => Some(self.select(sum_of_weights_squared, flow)),
-            _ => None,
-        }
+        self.array("sum_of_weights_squared", flow)
     }
 
     /// Bit-exact equality of axes, storage, `metadata`, and `writer_info`: all `NaN` floats compare equal and non-NaN
@@ -336,8 +284,8 @@ impl Histogram {
     /// checked against overflow; `mean` and `weighted_mean` combine via the parallel-variance formulas. The result
     /// keeps the first histogram's axes, `metadata`, and `writer_info`.
     pub fn merge<'a>(histograms: impl IntoIterator<Item = &'a Histogram>) -> Result<Histogram> {
-        let mut iter = histograms.into_iter();
-        let Some(first) = iter.next() else {
+        let mut histograms = histograms.into_iter();
+        let Some(first) = histograms.next() else {
             return Err(invalid(
                 "histograms",
                 "cannot merge an empty list of histograms",
@@ -345,242 +293,210 @@ impl Histogram {
         };
         first.validate()?;
         let storage_type = first.storage.storage_type();
-        let mut acc: Option<Storage> = (!first.storage.is_empty()).then(|| first.storage.clone());
-        for (i, h) in iter.enumerate() {
-            let idx = i + 1;
+        let mut merged = first.clone();
+        for (i, h) in (1..).zip(histograms) {
             h.validate()?;
             if h.storage.storage_type() != storage_type {
                 return Err(invalid(
                     "storage",
                     format!(
-                        "histogram {idx} has storage type {}, expected {}",
+                        "histogram {i} has storage type {}, expected {}",
                         h.storage.storage_type().name(),
                         storage_type.name()
                     ),
                 ));
             }
-            if h.axes.len() != first.axes.len()
-                || h.axes
-                    .iter()
-                    .zip(&first.axes)
-                    .any(|(a, b)| a.kind != b.kind)
-            {
+            let kinds = |h: &'a Histogram| h.axes.iter().map(|a| &a.kind);
+            if !kinds(h).eq(kinds(first)) {
                 return Err(invalid(
                     "axes",
-                    format!("histogram {idx} has axes that do not match histogram 0"),
+                    format!("histogram {i} has axes that do not match histogram 0"),
                 ));
             }
-            if h.storage.is_empty() {
-                continue;
-            }
-            match &mut acc {
-                None => acc = Some(h.storage.clone()),
-                Some(s) => add_storage_into(s, &h.storage)?,
+            if merged.storage.is_empty() {
+                merged.storage = h.storage.clone();
+            } else if !h.storage.is_empty() {
+                add_storage(&mut merged.storage, &h.storage)?;
             }
         }
-        Ok(Histogram {
-            axes: first.axes.clone(),
-            storage: acc.unwrap_or(Storage::Empty(storage_type)),
-            metadata: first.metadata.clone(),
-            writer_info: first.writer_info.clone(),
-        })
+        Ok(merged)
     }
 }
 
-fn wm_denom(w: f64, w2: f64) -> f64 {
-    if w == 0.0 {
-        0.0
-    } else {
-        let ww = w * w;
-        if ww.is_finite() {
-            (ww - w2) / w
-        } else {
-            w - w2 / w
-        }
-    }
-}
-
-fn add_storage_into(acc: &mut Storage, other: &Storage) -> Result<()> {
-    match (acc, other) {
-        (Storage::Int { values: a }, Storage::Int { values: b }) => {
-            for (k, (x, &y)) in a.iter_mut().zip(b).enumerate() {
-                *x = x.checked_add(y).ok_or_else(|| {
-                    invalid(
-                        format!("storage.values[{k}]"),
-                        format!("integer overflow adding {x} and {y}"),
-                    )
-                })?;
-            }
-        }
-        (Storage::Double { values: a }, Storage::Double { values: b }) => {
-            for (x, &y) in a.iter_mut().zip(b) {
-                *x += y;
-            }
-        }
-        (
-            Storage::Weighted {
-                values: av,
-                variances: ae,
-            },
-            Storage::Weighted {
-                values: bv,
-                variances: be,
-            },
-        ) => {
-            for (x, &y) in av.iter_mut().zip(bv) {
-                *x += y;
-            }
-            for (x, &y) in ae.iter_mut().zip(be) {
-                *x += y;
-            }
-        }
+/// Adds the cells of `other` to those of `sum`: storages of one type and length, neither [`Storage::Empty`].
+fn add_storage(sum: &mut Storage, other: &Storage) -> Result<()> {
+    match (sum, other) {
         (
             Storage::Mean {
-                counts: an,
-                values: am,
-                variances: av,
+                counts,
+                values,
+                variances,
             },
             Storage::Mean {
-                counts: bn,
-                values: bm,
-                variances: bv,
+                counts: other_counts,
+                values: other_values,
+                variances: other_variances,
             },
-        ) => {
-            for i in 0..an.len() {
-                let (n_a, n_b) = (an[i], bn[i]);
-                let (m_a, m_b) = (am[i], bm[i]);
-                let (v_a, v_b) = (av[i], bv[i]);
-                let n = n_a + n_b;
-                let m = if n == 0.0 {
-                    0.0
-                } else if n_b == 0.0 {
-                    m_a
-                } else if n_a == 0.0 {
-                    m_b
-                } else {
-                    (n_a * m_a + n_b * m_b) / n
-                };
-                let m2_a = if n_a > 1.0 && v_a.is_finite() {
-                    v_a * (n_a - 1.0)
-                } else {
-                    0.0
-                };
-                let m2_b = if n_b > 1.0 && v_b.is_finite() {
-                    v_b * (n_b - 1.0)
-                } else {
-                    0.0
-                };
-                let delta = if n_a != 0.0 && n_b != 0.0 && n != 0.0 {
-                    (m_a - m_b).powi(2) * n_a * n_b / n
-                } else {
-                    0.0
-                };
-                let m2 = m2_a + m2_b + delta;
-                let var = if n == 0.0 {
-                    0.0
-                } else if n > 1.0 {
-                    m2 / (n - 1.0)
-                } else {
-                    f64::NAN
-                };
-                an[i] = n;
-                am[i] = m;
-                av[i] = var;
-            }
-        }
+        ) => merge_means(
+            [counts, values, variances],
+            [other_counts, other_values, other_variances],
+        ),
         (
             Storage::WeightedMean {
-                sum_of_weights: aw,
-                sum_of_weights_squared: aw2,
-                values: am,
-                variances: av,
+                sum_of_weights,
+                sum_of_weights_squared,
+                values,
+                variances,
             },
             Storage::WeightedMean {
-                sum_of_weights: bw,
-                sum_of_weights_squared: bw2,
-                values: bm,
-                variances: bv,
+                sum_of_weights: other_weights,
+                sum_of_weights_squared: other_squares,
+                values: other_values,
+                variances: other_variances,
             },
-        ) => {
-            for i in 0..aw.len() {
-                let (w_a, w_b) = (aw[i], bw[i]);
-                let (w2_a, w2_b) = (aw2[i], bw2[i]);
-                let (m_a, m_b) = (am[i], bm[i]);
-                let (v_a, v_b) = (av[i], bv[i]);
-                let w = w_a + w_b;
-                let w2 = w2_a + w2_b;
-                let m = if w == 0.0 {
-                    0.0
-                } else if w_b == 0.0 {
-                    m_a
-                } else if w_a == 0.0 {
-                    m_b
-                } else {
-                    (w_a * m_a + w_b * m_b) / w
-                };
-                let d_a = wm_denom(w_a, w2_a);
-                let d_b = wm_denom(w_b, w2_b);
-                let m2_a = if d_a > 0.0 && d_a.is_finite() && v_a.is_finite() {
-                    v_a * d_a
-                } else {
-                    0.0
-                };
-                let m2_b = if d_b > 0.0 && d_b.is_finite() && v_b.is_finite() {
-                    v_b * d_b
-                } else {
-                    0.0
-                };
-                let delta = if w_a != 0.0 && w_b != 0.0 && w != 0.0 {
-                    (m_a - m_b).powi(2) * w_a * w_b / w
-                } else {
-                    0.0
-                };
-                let m2 = m2_a + m2_b + delta;
-                let d = wm_denom(w, w2);
-                let var = if d > 0.0 && d.is_finite() {
-                    m2 / d
-                } else {
-                    f64::NAN
-                };
-                aw[i] = w;
-                aw2[i] = w2;
-                am[i] = m;
-                av[i] = var;
+        ) => merge_weighted_means(
+            [sum_of_weights, sum_of_weights_squared, values, variances],
+            [other_weights, other_squares, other_values, other_variances],
+        ),
+        (sum, other) => {
+            for ((_, sum), (_, other)) in sum.arrays_mut().into_iter().zip(other.arrays()) {
+                match (sum, other) {
+                    (ArrayMut::Int(sum), ArrayRef::Int(other)) => {
+                        for (k, (x, &y)) in sum.iter_mut().zip(other).enumerate() {
+                            *x = x.checked_add(y).ok_or_else(|| {
+                                invalid(
+                                    format!("storage.values[{k}]"),
+                                    format!("integer overflow adding {x} and {y}"),
+                                )
+                            })?;
+                        }
+                    }
+                    (ArrayMut::Float(sum), ArrayRef::Float(other)) => {
+                        sum.iter_mut().zip(other).for_each(|(x, y)| *x += y)
+                    }
+                    _ => unreachable!("storages of one type"),
+                }
             }
         }
-        _ => unreachable!("validated non-empty storages of matching StorageType"),
     }
     Ok(())
 }
 
-/// The product of the axes' lengths, if every individual axis length and the total product are at most `MAX_CELLS`.
-pub(crate) fn cell_count(axes: &[Axis], flow: bool) -> Option<usize> {
-    let mut has_zero = false;
-    for a in axes {
-        let len = if flow { a.checked_extent()? } else { a.bins() };
-        if len > MAX_CELLS {
-            return None;
-        }
-        if len == 0 {
-            has_zero = true;
-        }
-    }
-    if has_zero {
-        return Some(0);
-    }
-    axes.iter()
-        .try_fold(1usize, |n, a| {
-            n.checked_mul(if flow { a.extent() } else { a.bins() })
-        })
-        .filter(|&n| n <= MAX_CELLS)
+/// A cell of a profile: its sum of weights (its counts, if they are not weighted), their mean, and the sum of squared
+/// deviations from it.
+struct Moments {
+    weight: f64,
+    mean: f64,
+    deviations: f64,
 }
 
-pub(crate) fn too_many(at: &str, axes: &[Axis]) -> crate::Error {
+impl Moments {
+    /// A cell of a `mean` storage.
+    fn counted(weight: f64, mean: f64, variance: f64) -> Moments {
+        let deviations = if weight > 1.0 && variance.is_finite() {
+            variance * (weight - 1.0)
+        } else {
+            0.0
+        };
+        Moments {
+            weight,
+            mean,
+            deviations,
+        }
+    }
+
+    /// A cell of a `weighted_mean` storage.
+    fn weighted(weight: f64, squares: f64, mean: f64, variance: f64) -> Moments {
+        Moments {
+            weight,
+            mean,
+            deviations: deviations(variance, weighted_denominator(weight, squares)),
+        }
+    }
+
+    /// The moments of the fills of both cells (the parallel-variance formula of Chan and West).
+    fn merge(self, other: Moments) -> Moments {
+        let (a, b, weight) = (self.weight, other.weight, self.weight + other.weight);
+        let mean = if weight == 0.0 {
+            0.0
+        } else if b == 0.0 {
+            self.mean
+        } else if a == 0.0 {
+            other.mean
+        } else {
+            (a * self.mean + b * other.mean) / weight
+        };
+        let between = if a != 0.0 && b != 0.0 && weight != 0.0 {
+            (self.mean - other.mean).powi(2) * a * b / weight
+        } else {
+            0.0
+        };
+        Moments {
+            weight,
+            mean,
+            deviations: self.deviations + other.deviations + between,
+        }
+    }
+}
+
+// Each of the two loops below is a function of its own: inside the `match` of `add_storage` the compiler makes them
+// half as fast.
+
+/// Merges the counts, means and variances of `mean` storages.
+fn merge_means(
+    [counts, means, variances]: [&mut [f64]; 3],
+    [other_counts, other_means, other_variances]: [&[f64]; 3],
+) {
+    for i in 0..counts.len() {
+        let cell = Moments::counted(counts[i], means[i], variances[i]);
+        let other = Moments::counted(other_counts[i], other_means[i], other_variances[i]);
+        let cell = cell.merge(other);
+        counts[i] = cell.weight;
+        means[i] = cell.mean;
+        variances[i] = if cell.weight == 0.0 {
+            0.0
+        } else if cell.weight > 1.0 {
+            cell.deviations / (cell.weight - 1.0)
+        } else {
+            f64::NAN
+        };
+    }
+}
+
+/// Merges the sums of weights and of their squares, the means and the variances of `weighted_mean` storages.
+fn merge_weighted_means(
+    [weights, squares, means, variances]: [&mut [f64]; 4],
+    [other_weights, other_squares, other_means, other_variances]: [&[f64]; 4],
+) {
+    for i in 0..weights.len() {
+        let (w, w2) = (other_weights[i], other_squares[i]);
+        let cell = Moments::weighted(weights[i], squares[i], means[i], variances[i]);
+        let other = Moments::weighted(w, w2, other_means[i], other_variances[i]);
+        let cell = cell.merge(other);
+        weights[i] = cell.weight;
+        squares[i] += w2;
+        means[i] = cell.mean;
+        let denominator = weighted_denominator(weights[i], squares[i]);
+        variances[i] = if denominator > 0.0 && denominator.is_finite() {
+            cell.deviations / denominator
+        } else {
+            f64::NAN
+        };
+    }
+}
+
+/// The cells of a histogram of these axes, flow bins included. Each length and their product are at most `MAX_CELLS`;
+/// `at` names the axes in the error.
+pub(crate) fn checked_cells(at: &str, axes: &[Axis]) -> Result<usize> {
     let lengths: Vec<usize> = axes.iter().map(Axis::extent).collect();
-    invalid(
-        at,
-        format!(
-            "axes of lengths {lengths:?} (flow bins included) make more than {MAX_CELLS} cells"
-        ),
-    )
+    let cells = cell_count(&lengths);
+    if cells > MAX_CELLS || lengths.iter().any(|&n| n > MAX_CELLS) {
+        return Err(invalid(
+            at,
+            format!(
+                "axes of lengths {lengths:?} (flow bins included) make more than {MAX_CELLS} cells"
+            ),
+        ));
+    }
+    Ok(cells)
 }

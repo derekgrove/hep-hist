@@ -112,242 +112,229 @@ use hep_root::columns::Kind;
 use hep_root::rntuple::{
     FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions, Structure,
 };
-use hep_root::write::{self, HistogramClass};
+use hep_root::write::{self, HistogramClass, WriteError};
 use hep_root::{
     classify, AnyHistogram, ByteSource, FieldData, Histogram1D, Histogram2D, Histogram3D,
     LocalFile, NdHistogram, ObjectKind, Profile, Profile2D, Profile3D, ProfileBins, RNTuple,
     RootFile, SparseHistogram, Values,
 };
 
-use crate::array::{integer, Array, Numbers};
+use crate::array::{cell_count, column_major, gather, integers, row_major, walk, Array};
 use crate::axis::{Axis, AxisKind};
 use crate::error::{invalid, join, Error, Result};
-use crate::histogram::{cell_count, too_many, Histogram, MAX_AXES, MAX_CELLS};
-use crate::json::{self, ArraySink, Arrays, Budget};
-use crate::storage::{ArrayRef, Storage, StorageType};
+use crate::histogram::{checked_cells, Histogram, MAX_AXES, MAX_CELLS};
+use crate::json::{self, Source};
+use crate::npy;
+use crate::storage::{deviations, weighted_denominator, ArrayRef, Storage, StorageType};
+use crate::tree;
 
 // ---------------------------------------------------------------------------------------------------------------
 // From ROOT: TH1-TH3, TProfile-TProfile3D, THn, THnSparse
 
-/// One axis, and whether ROOT's underflow cell along it is dropped (a labelled axis).
-fn axis(a: &hep_root::Axis, at: &str) -> Result<(Axis, bool)> {
-    let (kind, labelled) = if !a.labels.is_empty() {
+fn axis(a: &hep_root::Axis, at: &str) -> Result<Axis> {
+    let refused = |why: String| Error::Unsupported(format!("{at}: axis {} {why}", a.name));
+    let kind = if !a.labels.is_empty() {
+        let one_each = "a category axis needs one label per bin";
         if a.labels.len() != a.bins {
-            return Err(Error::Unsupported(format!(
-                "{at}: axis {} has {} labels for {} bins; a category axis needs one label per bin",
-                a.name,
-                a.labels.len(),
-                a.bins
+            let (labels, bins) = (a.labels.len(), a.bins);
+            return Err(refused(format!(
+                "has {labels} labels for {bins} bins; {one_each}"
             )));
         }
-        let mut slots: Vec<Option<&str>> = vec![None; a.bins];
-        for (bin, label) in &a.labels {
-            if *bin == 0 || *bin > a.bins {
-                return Err(Error::Unsupported(format!(
-                    "{at}: axis {} labels bin {bin}, outside 1..={}; a category axis needs one label per bin",
-                    a.name, a.bins
-                )));
-            }
-            let slot = &mut slots[*bin - 1];
-            if slot.is_some() {
-                return Err(Error::Unsupported(format!(
-                    "{at}: axis {} gives more than one label to bin {bin}; a category axis needs one label per bin",
-                    a.name
-                )));
-            }
-            *slot = Some(label.as_str());
-        }
+        // There are as many labels as bins, so each bin has one when none has two.
+        let mut categories = vec![None; a.bins];
         let mut seen = HashSet::with_capacity(a.bins);
-        let mut categories = Vec::with_capacity(a.bins);
-        for (i, slot) in slots.into_iter().enumerate() {
-            let Some(label) = slot else {
-                return Err(Error::Unsupported(format!(
-                    "{at}: axis {} has no label for bin {}; a category axis needs one label per bin",
-                    a.name,
-                    i + 1
-                )));
-            };
-            if !seen.insert(label) {
-                return Err(Error::Unsupported(format!(
-                    "{at}: axis {} gives the label {label:?} to two bins",
-                    a.name
+        for (bin, label) in &a.labels {
+            let slot = bin.checked_sub(1).and_then(|k| categories.get_mut(k));
+            let slot = slot.ok_or_else(|| {
+                refused(format!(
+                    "labels bin {bin}, outside 1..={}; {one_each}",
+                    a.bins
+                ))
+            })?;
+            if slot.replace(label.clone()).is_some() {
+                return Err(refused(format!(
+                    "gives more than one label to bin {bin}; {one_each}"
                 )));
             }
-            categories.push(label.to_string());
+            if !seen.insert(label) {
+                return Err(refused(format!("gives the label {label:?} to two bins")));
+            }
         }
-        (
-            AxisKind::CategoryStr {
-                categories,
-                flow: true,
-            },
-            true,
-        )
+        AxisKind::CategoryStr {
+            categories: categories.into_iter().flatten().collect(),
+            flow: true,
+        }
     } else if !a.edges.is_empty() {
         if a.bins.checked_add(1) != Some(a.edges.len()) {
-            return Err(invalid(
-                at,
-                format!(
-                    "axis {} has {} edges for {} bins",
-                    a.name,
-                    a.edges.len(),
-                    a.bins
-                ),
-            ));
+            let (name, edges, bins) = (&a.name, a.edges.len(), a.bins);
+            let reason = format!("axis {name} has {edges} edges for {bins} bins");
+            return Err(invalid(at, reason));
         }
-        (
-            AxisKind::Variable {
-                edges: a.edges.clone(),
-                underflow: true,
-                overflow: true,
-                circular: false,
-            },
-            false,
-        )
+        AxisKind::Variable {
+            edges: a.edges.clone(),
+            underflow: true,
+            overflow: true,
+            circular: false,
+        }
     } else {
-        (
-            AxisKind::Regular {
-                bins: a.bins,
-                lower: a.min,
-                upper: a.max,
-                underflow: true,
-                overflow: true,
-                circular: false,
-            },
-            false,
-        )
+        AxisKind::Regular {
+            bins: a.bins,
+            lower: a.min,
+            upper: a.max,
+            underflow: true,
+            overflow: true,
+            circular: false,
+        }
     };
-    Ok((
-        Axis::new(kind)
-            .with_metadata("name", a.name.as_str())
-            .with_metadata("label", a.title.as_str()),
-        labelled,
-    ))
+    Ok(Axis::new(kind)
+        .with_metadata("name", a.name.as_str())
+        .with_metadata("label", a.title.as_str()))
 }
 
-/// The axes of a histogram, and helpers reordering ROOT's cells (x-fastest for TH1-TH3 / TProfile*, or row-major
-/// for THn) into UHI's row-major order without the underflow of labelled axes.
-struct Layout {
+/// The axes of a ROOT object, and where the cells they have are among ROOT's: `bins + 2` along every axis, of which
+/// a labelled axis has no underflow.
+struct Layout<'a> {
+    /// The object's name, for errors.
+    name: &'a str,
     axes: Vec<Axis>,
-    root_extents: Vec<usize>,
-    skips: Vec<usize>,
+    shape: Vec<usize>,
     cells: usize,
-    at: String,
+    /// ROOT's cells along each axis, and the distance between neighbours in its arrays.
+    root_shape: Vec<usize>,
+    root_strides: Vec<usize>,
 }
 
-impl Layout {
-    fn new(axes: &[&hep_root::Axis], name: &str) -> Result<Layout> {
-        let at = name.to_string();
+impl<'a> Layout<'a> {
+    /// `strides` gives the order of ROOT's cells: [`column_major`] for TH1-TH3 and the profiles, [`row_major`] for
+    /// THn.
+    fn new(
+        axes: impl IntoIterator<Item = &'a hep_root::Axis>,
+        name: &'a str,
+        strides: fn(&[usize]) -> Vec<usize>,
+    ) -> Result<Self> {
+        let axes: Vec<_> = axes.into_iter().collect();
         if axes.len() > MAX_AXES {
-            return Err(invalid(
-                &at,
-                format!("{} axes (at most {MAX_AXES})", axes.len()),
-            ));
+            let reason = format!("{} axes (at most {MAX_AXES})", axes.len());
+            return Err(invalid(name, reason));
         }
-        let mut out_axes = Vec::with_capacity(axes.len());
-        let mut root_extents = Vec::with_capacity(axes.len());
-        let mut skips = Vec::with_capacity(axes.len());
-        for a in axes {
-            let (axis, labelled) = axis(a, &at)?;
-            let extent = a.bins.checked_add(2).ok_or_else(|| {
-                invalid(
-                    &at,
-                    format!("axis {} has too many bins ({})", a.name, a.bins),
-                )
-            })?;
-            out_axes.push(axis);
-            root_extents.push(extent);
-            skips.push(labelled as usize);
-        }
-        let cells = cell_count(&out_axes, true).ok_or_else(|| too_many(&at, &out_axes))?;
+        let axes = axes
+            .into_iter()
+            .map(|a| axis(a, name))
+            .collect::<Result<Vec<_>>>()?;
+        let cells = checked_cells(name, &axes)?;
+        let root_shape: Vec<usize> = axes.iter().map(|a| a.bins() + 2).collect();
         Ok(Layout {
-            axes: out_axes,
-            root_extents,
-            skips,
+            name,
+            shape: axes.iter().map(Axis::extent).collect(),
+            axes,
             cells,
-            at,
+            root_strides: strides(&root_shape),
+            root_shape,
         })
     }
 
-    fn check_len(&self, len: usize, what: &str) -> Result<()> {
-        let expected = self
-            .root_extents
-            .iter()
-            .try_fold(1usize, |n, &e| n.checked_mul(e));
-        if expected != Some(len) {
-            let bins: Vec<usize> = self.root_extents.iter().map(|e| e - 2).collect();
+    /// How many of ROOT's cells along each axis come before the first of the histogram's.
+    fn skipped(&self) -> impl Iterator<Item = usize> + '_ {
+        self.axes.iter().map(|a| !a.underflow() as usize)
+    }
+
+    /// The histogram's cells, in its order, out of an array of ROOT's (`what` it is, for errors).
+    fn cells(&self, root: &[f64], what: &str) -> Result<Vec<f64>> {
+        if cell_count(&self.root_shape) != root.len() {
+            let bins: Vec<usize> = self.axes.iter().map(Axis::bins).collect();
+            let found = root.len();
             return Err(invalid(
-                &self.at,
-                format!("{len} {what} for axes of {bins:?} bins (with underflow and overflow)"),
+                self.name,
+                format!("{found} {what} for axes of {bins:?} bins (with underflow and overflow)"),
             ));
         }
-        Ok(())
+        let first = self.skipped().zip(&self.root_strides);
+        let first = first.map(|(skipped, stride)| skipped * stride).sum();
+        Ok(gather(root, &self.shape, &self.root_strides, first))
     }
 
-    /// Reorder ROOT global-bin cells (x fastest, all flow bins) into UHI row-major order (last axis fastest,
-    /// without labelled-axis underflow).
-    fn reorder(&self, cells: &[f64], what: &str) -> Result<Vec<f64>> {
-        self.check_len(cells.len(), what)?;
-        let extents: Vec<usize> = self.axes.iter().map(Axis::extent).collect();
-        let mut out = Vec::with_capacity(self.cells);
-        let mut index = vec![0usize; extents.len()];
-        for _ in 0..self.cells {
-            let position = (0..index.len()).rev().fold(0, |p, d| {
-                p * self.root_extents[d] + index[d] + self.skips[d]
+    /// The storage of a histogram of this class: `weighted` when it has sums of squared weights.
+    fn storage(&self, class: &str, values: Vec<f64>, sumw2: Option<Vec<f64>>) -> Result<Storage> {
+        if let Some(variances) = sumw2 {
+            return Ok(Storage::Weighted { values, variances });
+        }
+        if unweighted(class) == StorageType::Double {
+            return Ok(Storage::Double { values });
+        }
+        let values = integers(values).map_err(|(_, x)| {
+            let reason = format!("the {class} content {x} is not a 64-bit integer");
+            invalid(self.name, reason)
+        })?;
+        Ok(Storage::Int { values })
+    }
+
+    /// The storage of a histogram that keeps all of ROOT's cells.
+    fn dense(&self, class: &str, contents: &[f64], sumw2: &[f64]) -> Result<Storage> {
+        let values = self.cells(contents, "contents")?;
+        let sumw2 = (!sumw2.is_empty()).then(|| self.cells(sumw2, "fSumw2 values"));
+        self.storage(class, values, sumw2.transpose()?)
+    }
+
+    /// The storage of a profile: `weighted_mean` when it has sums of squared weights per bin.
+    fn profile(&self, bins: &ProfileBins) -> Result<Storage> {
+        let weights = self.cells(&bins.bin_entries, "bin entries")?;
+        let sum_wy = self.cells(&bins.sum_wy, "bin contents")?;
+        let sum_wy2 = self.cells(&bins.sum_wy2, "fSumw2 values")?;
+        let squares = match &bins.bin_sumw2[..] {
+            [] => None,
+            squares => Some(self.cells(squares, "fBinSumw2 values")?),
+        };
+        let mut values = Vec::with_capacity(self.cells);
+        let mut variances = Vec::with_capacity(self.cells);
+        for (c, &w) in weights.iter().enumerate() {
+            let mean = if w == 0.0 { 0.0 } else { sum_wy[c] / w };
+            let deviations = (sum_wy2[c] - w * (mean * mean)).max(0.0);
+            let denominator = match &squares {
+                Some(w2) => weighted_denominator(w, w2[c]),
+                None => w - 1.0,
+            };
+            values.push(mean);
+            variances.push(if squares.is_none() && w == 0.0 {
+                -0.0
+            } else if denominator > 0.0 && denominator.is_finite() {
+                deviations / denominator
+            } else {
+                f64::NAN
             });
-            out.push(cells[position]);
-            for d in (0..index.len()).rev() {
-                index[d] += 1;
-                if index[d] < extents[d] {
-                    break;
-                }
-                index[d] = 0;
-            }
         }
-        Ok(out)
+        Ok(match squares {
+            None => Storage::Mean {
+                counts: weights,
+                values,
+                variances,
+            },
+            Some(sum_of_weights_squared) => Storage::WeightedMean {
+                sum_of_weights: weights,
+                sum_of_weights_squared,
+                values,
+                variances,
+            },
+        })
     }
 
-    /// Extract UHI row-major cells from a `TNDArray` row-major buffer (last axis fastest, all flow bins),
-    /// dropping underflow cells along labelled axes.
-    fn reorder_row_major(&self, cells: &[f64], what: &str) -> Result<Vec<f64>> {
-        self.check_len(cells.len(), what)?;
-        if self.skips.iter().all(|&s| s == 0) {
-            return Ok(cells.to_vec());
-        }
-        let extents: Vec<usize> = self.axes.iter().map(Axis::extent).collect();
-        let mut out = Vec::with_capacity(self.cells);
-        let mut index = vec![0usize; extents.len()];
-        for _ in 0..self.cells {
-            let position = (0..index.len()).fold(0, |p, d| {
-                p * self.root_extents[d] + index[d] + self.skips[d]
-            });
-            out.push(cells[position]);
-            for d in (0..index.len()).rev() {
-                index[d] += 1;
-                if index[d] < extents[d] {
-                    break;
-                }
-                index[d] = 0;
-            }
-        }
-        Ok(out)
-    }
-
-    fn histogram(self, storage: Storage, name: &str, title: &str) -> Result<Histogram> {
+    fn histogram(self, storage: Storage, title: &str) -> Result<Histogram> {
         Ok(Histogram::new(self.axes, storage)?
-            .with_metadata("name", name)
+            .with_metadata("name", self.name)
             .with_metadata("label", title))
     }
 }
 
-/// Whether a `THn*` class name stores integer bin counts.
-fn is_nd_int_class(class: &str) -> bool {
-    let c = class.trim();
-    if matches!(c, "THnC" | "THnS" | "THnI" | "THnL" | "THnL64") {
-        return true;
-    }
-    if let Some(inner) = c.strip_prefix("THnT<").and_then(|s| s.strip_suffix('>')) {
-        return matches!(
-            inner.trim(),
+/// The storage of a histogram of this class without sums of squared weights: `int` for the kinds that hold integers,
+/// such as `TH1I`, `THnL64`, `THnT<short>` and `THnSparseT<TArrayC>`.
+fn unweighted(class: &str) -> StorageType {
+    let class = class.trim();
+    let element = class
+        .split_once('<')
+        .and_then(|(_, element)| element.strip_suffix('>'));
+    let int = match element.map(str::trim) {
+        Some(element) => matches!(
+            element,
             "char"
                 | "signed char"
                 | "Char_t"
@@ -365,175 +352,53 @@ fn is_nd_int_class(class: &str) -> bool {
                 | "Long_t"
                 | "Long64_t"
                 | "int64_t"
-        );
-    }
-    false
-}
-
-/// Whether a `THnSparse*` class name stores integer bin counts.
-fn is_sparse_int_class(class: &str) -> bool {
-    let c = class.trim();
-    if matches!(
-        c,
-        "THnSparseC" | "THnSparseS" | "THnSparseI" | "THnSparseL" | "THnSparseL64"
-    ) {
-        return true;
-    }
-    if let Some(inner) = c
-        .strip_prefix("THnSparseT<")
-        .and_then(|s| s.strip_suffix('>'))
-    {
-        return matches!(
-            inner.trim(),
-            "TArrayC" | "TArrayS" | "TArrayI" | "TArrayL" | "TArrayL64"
-        );
-    }
-    false
-}
-
-/// The storage of a TH1, TH2 or TH3.
-fn storage(layout: &Layout, class: &str, contents: &[f64], sumw2: &[f64]) -> Result<Storage> {
-    let values = layout.reorder(contents, "contents")?;
-    if !sumw2.is_empty() {
-        return Ok(Storage::Weighted {
-            values,
-            variances: layout.reorder(sumw2, "fSumw2 values")?,
-        });
-    }
-    if class.starts_with("TH") && class.ends_with(['C', 'S', 'I', 'L']) {
-        let values = values
-            .iter()
-            .map(|&v| {
-                integer(v).ok_or_else(|| {
-                    invalid(
-                        &layout.at,
-                        format!("the {class} content {v} is not a 64-bit integer"),
-                    )
-                })
-            })
-            .collect::<Result<_>>()?;
-        return Ok(Storage::Int { values });
-    }
-    Ok(Storage::Double { values })
-}
-
-/// Weighted sample variance denominator `Σw - Σw² / Σw`, computed as `(w * w - w2) / w` so a single fill
-/// (`w2 == w * w`) gives exact `0.0` instead of floating-point rounding noise on non-dyadic weights.
-fn weighted_denominator(w: f64, w2: f64) -> f64 {
-    if w == 0.0 {
-        0.0
+                | "TArrayC"
+                | "TArrayS"
+                | "TArrayI"
+                | "TArrayL"
+                | "TArrayL64"
+        ),
+        None => class.trim_end_matches("64").ends_with(['C', 'S', 'I', 'L']),
+    };
+    if int {
+        StorageType::Int
     } else {
-        let ww = w * w;
-        if ww.is_finite() {
-            (ww - w2) / w
-        } else {
-            w - w2 / w
-        }
+        StorageType::Double
     }
 }
 
-/// The storage of a TProfile, TProfile2D or TProfile3D.
-fn profile_storage(layout: &Layout, bins: &ProfileBins) -> Result<Storage> {
-    let cells = bins.bin_entries.len();
-    layout.check_len(cells, "bin entries")?;
-    if bins.sum_wy.len() != cells {
-        return Err(invalid(
-            &layout.at,
-            format!("{} bin contents for {cells} cells", bins.sum_wy.len()),
-        ));
-    }
-    if bins.sum_wy2.len() != cells {
-        return Err(invalid(
-            &layout.at,
-            format!("{} fSumw2 values for {cells} cells", bins.sum_wy2.len()),
-        ));
-    }
-    if !bins.bin_sumw2.is_empty() && bins.bin_sumw2.len() != cells {
-        return Err(invalid(
-            &layout.at,
-            format!(
-                "{} fBinSumw2 values for {cells} cells",
-                bins.bin_sumw2.len()
-            ),
-        ));
-    }
-    let counts = &bins.bin_entries;
-    let means: Vec<f64> = (0..cells).map(|c| bins.content(c)).collect();
-    let deviations: Vec<f64> = (0..cells)
-        .map(|c| {
-            let (w, mean) = (counts[c], means[c]);
-            (bins.sum_wy2[c] - w * (mean * mean)).max(0.0)
-        })
-        .collect();
-    if bins.bin_sumw2.is_empty() {
-        let variances: Vec<f64> = deviations
-            .iter()
-            .zip(counts)
-            .map(|(&d, &n)| {
-                if n == 0.0 {
-                    -0.0
-                } else if n - 1.0 <= 0.0 || !n.is_finite() {
-                    f64::NAN
-                } else {
-                    d / (n - 1.0)
-                }
-            })
-            .collect();
-        return Ok(Storage::Mean {
-            counts: layout.reorder(counts, "bin entries")?,
-            values: layout.reorder(&means, "bin means")?,
-            variances: layout.reorder(&variances, "variances")?,
-        });
-    }
-    let variances: Vec<f64> = (0..cells)
-        .map(|c| {
-            let denom = weighted_denominator(counts[c], bins.bin_sumw2[c]);
-            if denom <= 0.0 || !denom.is_finite() {
-                f64::NAN
-            } else {
-                deviations[c] / denom
+/// `TryFrom` for the histogram and the profile of each number of axes, whose fields have the same names.
+macro_rules! try_from_root {
+    ($($histogram:ident, $profile:ident: $($axis:ident),+;)+) => {$(
+        impl TryFrom<&$histogram> for Histogram {
+            type Error = Error;
+
+            /// See the [module](self) for what is kept and dropped.
+            fn try_from(h: &$histogram) -> Result<Histogram> {
+                let layout = Layout::new([$(&h.$axis),+], &h.name, column_major)?;
+                let storage = layout.dense(&h.class_name, &h.contents, &h.sumw2)?;
+                layout.histogram(storage, &h.title)
             }
-        })
-        .collect();
-    Ok(Storage::WeightedMean {
-        sum_of_weights: layout.reorder(counts, "bin entries")?,
-        sum_of_weights_squared: layout.reorder(&bins.bin_sumw2, "fBinSumw2 values")?,
-        values: layout.reorder(&means, "bin means")?,
-        variances: layout.reorder(&variances, "variances")?,
-    })
+        }
+
+        impl TryFrom<&$profile> for Histogram {
+            type Error = Error;
+
+            /// See the [module](self) for what is kept and dropped.
+            fn try_from(p: &$profile) -> Result<Histogram> {
+                let h = &p.histogram;
+                let layout = Layout::new([$(&h.$axis),+], &h.name, column_major)?;
+                let storage = layout.profile(&p.bins)?;
+                layout.histogram(storage, &h.title)
+            }
+        }
+    )+};
 }
 
-impl TryFrom<&Histogram1D> for Histogram {
-    type Error = Error;
-
-    /// See the [module](self) for what is kept and dropped.
-    fn try_from(h: &Histogram1D) -> Result<Histogram> {
-        let layout = Layout::new(&[&h.x_axis], &h.name)?;
-        let storage = storage(&layout, &h.class_name, &h.contents, &h.sumw2)?;
-        layout.histogram(storage, &h.name, &h.title)
-    }
-}
-
-impl TryFrom<&Histogram2D> for Histogram {
-    type Error = Error;
-
-    /// See the [module](self) for what is kept and dropped.
-    fn try_from(h: &Histogram2D) -> Result<Histogram> {
-        let layout = Layout::new(&[&h.x_axis, &h.y_axis], &h.name)?;
-        let storage = storage(&layout, &h.class_name, &h.contents, &h.sumw2)?;
-        layout.histogram(storage, &h.name, &h.title)
-    }
-}
-
-impl TryFrom<&Histogram3D> for Histogram {
-    type Error = Error;
-
-    /// See the [module](self) for what is kept and dropped.
-    fn try_from(h: &Histogram3D) -> Result<Histogram> {
-        let layout = Layout::new(&[&h.x_axis, &h.y_axis, &h.z_axis], &h.name)?;
-        let storage = storage(&layout, &h.class_name, &h.contents, &h.sumw2)?;
-        layout.histogram(storage, &h.name, &h.title)
-    }
+try_from_root! {
+    Histogram1D, Profile: x_axis;
+    Histogram2D, Profile2D: x_axis, y_axis;
+    Histogram3D, Profile3D: x_axis, y_axis, z_axis;
 }
 
 impl TryFrom<&AnyHistogram> for Histogram {
@@ -548,42 +413,6 @@ impl TryFrom<&AnyHistogram> for Histogram {
     }
 }
 
-impl TryFrom<&Profile> for Histogram {
-    type Error = Error;
-
-    /// See the [module](self) for what is kept and dropped.
-    fn try_from(p: &Profile) -> Result<Histogram> {
-        let h = &p.histogram;
-        let layout = Layout::new(&[&h.x_axis], &h.name)?;
-        let storage = profile_storage(&layout, &p.bins)?;
-        layout.histogram(storage, &h.name, &h.title)
-    }
-}
-
-impl TryFrom<&Profile2D> for Histogram {
-    type Error = Error;
-
-    /// See the [module](self) for what is kept and dropped.
-    fn try_from(p: &Profile2D) -> Result<Histogram> {
-        let h = &p.histogram;
-        let layout = Layout::new(&[&h.x_axis, &h.y_axis], &h.name)?;
-        let storage = profile_storage(&layout, &p.bins)?;
-        layout.histogram(storage, &h.name, &h.title)
-    }
-}
-
-impl TryFrom<&Profile3D> for Histogram {
-    type Error = Error;
-
-    /// See the [module](self) for what is kept and dropped.
-    fn try_from(p: &Profile3D) -> Result<Histogram> {
-        let h = &p.histogram;
-        let layout = Layout::new(&[&h.x_axis, &h.y_axis, &h.z_axis], &h.name)?;
-        let storage = profile_storage(&layout, &p.bins)?;
-        layout.histogram(storage, &h.name, &h.title)
-    }
-}
-
 impl TryFrom<&NdHistogram> for Histogram {
     type Error = Error;
 
@@ -592,38 +421,13 @@ impl TryFrom<&NdHistogram> for Histogram {
     /// An unfilled `THn` (`contents` and `sumw2` both empty) becomes [`Storage::Empty`] of the class's type
     /// (`int` or `double`). See the [module](self) for what is kept and dropped.
     fn try_from(h: &NdHistogram) -> Result<Histogram> {
-        let axis_refs: Vec<&hep_root::Axis> = h.axes.iter().collect();
-        let layout = Layout::new(&axis_refs, &h.name)?;
-        let is_int = is_nd_int_class(&h.class_name);
+        let layout = Layout::new(&h.axes, &h.name, row_major)?;
         let storage = if h.contents.is_empty() && h.sumw2.is_empty() {
-            Storage::Empty(if is_int {
-                StorageType::Int
-            } else {
-                StorageType::Double
-            })
+            Storage::Empty(unweighted(&h.class_name))
         } else {
-            let values = layout.reorder_row_major(&h.contents, "contents")?;
-            if !h.sumw2.is_empty() {
-                let variances = layout.reorder_row_major(&h.sumw2, "fSumw2 values")?;
-                Storage::Weighted { values, variances }
-            } else if is_int {
-                let values = values
-                    .iter()
-                    .map(|&v| {
-                        integer(v).ok_or_else(|| {
-                            invalid(
-                                &layout.at,
-                                format!("the {} content {v} is not a 64-bit integer", h.class_name),
-                            )
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                Storage::Int { values }
-            } else {
-                Storage::Double { values }
-            }
+            layout.dense(&h.class_name, &h.contents, &h.sumw2)?
         };
-        layout.histogram(storage, &h.name, &h.title)
+        layout.histogram(storage, &h.title)
     }
 }
 
@@ -636,91 +440,54 @@ impl TryFrom<&SparseHistogram> for Histogram {
     /// Enforces `MAX_AXES` and `MAX_CELLS` before allocating storage arrays, and drops bins in the underflow of
     /// labelled axes (consistent with `TH1`–`TH3` and uproot).
     fn try_from(h: &SparseHistogram) -> Result<Histogram> {
-        let axis_refs: Vec<&hep_root::Axis> = h.axes.iter().collect();
-        let layout = Layout::new(&axis_refs, &h.name)?;
-        let has_sumw2 = h.bins.iter().any(|b| b.sumw2.is_some());
-        let is_int = !has_sumw2 && is_sparse_int_class(&h.class_name);
+        let layout = Layout::new(&h.axes, &h.name, row_major)?;
         if h.bins.is_empty() {
-            let st = if is_int {
-                StorageType::Int
-            } else {
-                StorageType::Double
-            };
-            return layout.histogram(Storage::Empty(st), &h.name, &h.title);
+            let storage = Storage::Empty(unweighted(&h.class_name));
+            return layout.histogram(storage, &h.title);
         }
-        let extents: Vec<usize> = layout.axes.iter().map(Axis::extent).collect();
-        let ndim = h.axes.len();
-        // Validate every bin's coordinates before allocating dense storage arrays.
-        let mut placements: Vec<(usize, usize)> = Vec::with_capacity(h.bins.len());
+        // Every bin's coordinates are checked before the arrays of all cells are made.
+        let mut placed = Vec::with_capacity(h.bins.len());
         let mut seen = HashSet::with_capacity(h.bins.len());
         for (k, bin) in h.bins.iter().enumerate() {
-            if bin.coords.len() != ndim {
-                return Err(invalid(
-                    &layout.at,
-                    format!(
-                        "sparse bin {k} has {} coordinates for {ndim} axes",
-                        bin.coords.len()
-                    ),
-                ));
+            let bad = |what: String| invalid(layout.name, format!("sparse bin {k} {what}"));
+            if bin.coords.len() != h.axes.len() {
+                let (coordinates, axes) = (bin.coords.len(), h.axes.len());
+                return Err(bad(format!(
+                    "has {coordinates} coordinates for {axes} axes"
+                )));
             }
-            let mut drop_underflow = false;
-            let mut pos = 0usize;
-            for (d, &coord) in bin.coords.iter().enumerate() {
-                if coord < 0 || (coord as usize) >= layout.root_extents[d] {
-                    return Err(invalid(
-                        &layout.at,
-                        format!(
-                            "sparse bin {k} has coordinate {coord} on axis {d}, outside 0..={}",
-                            layout.root_extents[d] - 1
-                        ),
-                    ));
-                }
-                let c = coord as usize;
-                if c < layout.skips[d] {
-                    drop_underflow = true;
-                } else if !drop_underflow {
-                    pos = pos * extents[d] + (c - layout.skips[d]);
-                }
+            // None for a bin in the underflow of a labelled axis.
+            let mut position = Some(0);
+            for ((d, &coordinate), skipped) in bin.coords.iter().enumerate().zip(layout.skipped()) {
+                let last = layout.root_shape[d] - 1;
+                let c = usize::try_from(coordinate).ok().filter(|&c| c <= last);
+                let c = c.ok_or_else(|| {
+                    bad(format!(
+                        "has coordinate {coordinate} on axis {d}, outside 0..={last}"
+                    ))
+                })?;
+                position = position
+                    .zip(c.checked_sub(skipped))
+                    .map(|(p, c)| p * layout.shape[d] + c);
             }
-            if !drop_underflow {
-                if !seen.insert(pos) {
-                    return Err(invalid(
-                        &layout.at,
-                        format!("sparse bin {k} repeats coordinates of an earlier bin"),
-                    ));
+            if let Some(position) = position {
+                if !seen.insert(position) {
+                    return Err(bad("repeats coordinates of an earlier bin".into()));
                 }
-                placements.push((k, pos));
+                placed.push((position, bin));
             }
         }
-        let storage = if has_sumw2 {
-            let mut values = vec![0.0; layout.cells];
-            let mut variances = vec![0.0; layout.cells];
-            for (k, pos) in placements {
-                let bin = &h.bins[k];
-                values[pos] = bin.content;
-                variances[pos] = bin.sumw2.unwrap_or(0.0);
+        let weighted = h.bins.iter().any(|bin| bin.sumw2.is_some());
+        let mut values = vec![0.0; layout.cells];
+        let mut sumw2 = weighted.then(|| vec![0.0; layout.cells]);
+        for (position, bin) in placed {
+            values[position] = bin.content;
+            if let Some(sumw2) = &mut sumw2 {
+                sumw2[position] = bin.sumw2.unwrap_or(0.0);
             }
-            Storage::Weighted { values, variances }
-        } else if is_int {
-            let mut values = vec![0i64; layout.cells];
-            for (k, pos) in placements {
-                let v = h.bins[k].content;
-                values[pos] = integer(v).ok_or_else(|| {
-                    invalid(
-                        &layout.at,
-                        format!("the {} content {v} is not a 64-bit integer", h.class_name),
-                    )
-                })?;
-            }
-            Storage::Int { values }
-        } else {
-            let mut values = vec![0.0; layout.cells];
-            for (k, pos) in placements {
-                values[pos] = h.bins[k].content;
-            }
-            Storage::Double { values }
-        };
-        layout.histogram(storage, &h.name, &h.title)
+        }
+        let storage = layout.storage(&h.class_name, values, sumw2)?;
+        layout.histogram(storage, &h.title)
     }
 }
 
@@ -767,183 +534,56 @@ pub fn add(directory: &mut write::Directory, name: &str, h: &Histogram) -> Resul
     to_root(h, name)?.add_to(directory)
 }
 
-/// The object's title: the `label` when there is one, even empty (as `try_from` sets it from an empty ROOT
-/// title), or else the `name`, or else nothing.
-fn title(metadata: &crate::Metadata) -> String {
-    let text = |key: &str| metadata.get(key).and_then(|v| v.as_str()).map(String::from);
-    text("label").or_else(|| text("name")).unwrap_or_default()
-}
-
 /// An axis title: the `label` when it is not empty, or else the `name` (what hist's `axis.label` gives), except
 /// that ROOT's own axis names `xaxis`, `yaxis` and `zaxis`, which `try_from` gives every axis from ROOT, give no
 /// title.
-fn axis_title(metadata: &crate::Metadata) -> String {
-    let text = |key: &str| {
-        metadata
-            .get(key)
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+fn axis_title(axis: &Axis) -> String {
+    let title = match (axis.label(), axis.name()) {
+        (None | Some(""), Some("xaxis" | "yaxis" | "zaxis")) => "",
+        (None | Some(""), name) => name.unwrap_or_default(),
+        (Some(label), _) => label,
     };
-    match (text("label"), text("name")) {
-        (Some(label), _) => label.to_string(),
-        (None, Some("xaxis" | "yaxis" | "zaxis")) | (None, None) => String::new(),
-        (None, Some(name)) => name.to_string(),
-    }
+    title.to_string()
 }
 
-/// A ROOT axis of `h`: its binning, its labels, and how its UHI cells sit among ROOT's `bins + 2`.
-struct RootAxis {
-    binning: write::Axis,
-    labels: Vec<(usize, String)>,
-    title: String,
-    bins: usize,
-    underflow: bool,
-    overflow: bool,
-}
+/// The labels of a ROOT axis: (bin, label) pairs.
+type Labels = Vec<(usize, String)>;
 
-impl RootAxis {
-    fn new(axis: &Axis, i: usize) -> Result<RootAxis> {
-        let at = format!("axes[{i}]");
-        let counting = |n: usize| write::Axis::Variable((0..=n).map(|k| k as f64).collect());
-        let (binning, labels) = match &axis.kind {
-            AxisKind::Regular {
-                bins, lower, upper, ..
-            } => {
-                if *bins == 0 || lower >= upper {
-                    return Err(Error::Unsupported(format!("{at}: a regular axis of {bins} bins from {lower} to {upper}; ROOT needs a bin and lower < upper")));
-                }
-                (
-                    write::Axis::Fixed {
-                        bins: *bins,
-                        min: *lower,
-                        max: *upper,
-                    },
-                    vec![],
-                )
-            }
-            AxisKind::Variable { edges, .. } => (write::Axis::Variable(edges.clone()), vec![]),
-            AxisKind::CategoryStr { categories, .. } if categories.is_empty() => {
+/// The bins of a ROOT axis, and its labels.
+fn binning(axis: &Axis, at: &str) -> Result<(write::Axis, Labels)> {
+    let counting = |bins: usize| write::Axis::Variable((0..=bins).map(|k| k as f64).collect());
+    let labelled = |labels: Vec<String>| {
+        if labels.is_empty() {
+            let reason = "a category axis without categories; ROOT needs a bin";
+            return Err(Error::Unsupported(format!("{at}: {reason}")));
+        }
+        Ok((counting(labels.len()), (1..).zip(labels).collect()))
+    };
+    match &axis.kind {
+        AxisKind::Regular {
+            bins, lower, upper, ..
+        } => {
+            if *bins == 0 || lower >= upper {
                 return Err(Error::Unsupported(format!(
-                    "{at}: a category axis without categories; ROOT needs a bin"
+                    "{at}: a regular axis of {bins} bins from {lower} to {upper}; ROOT needs a bin and lower < upper"
                 )));
             }
-            AxisKind::CategoryStr { categories, .. } => (
-                counting(categories.len()),
-                categories
-                    .iter()
-                    .enumerate()
-                    .map(|(k, c)| (k + 1, c.clone()))
-                    .collect(),
-            ),
-            AxisKind::CategoryInt { categories, .. } if categories.is_empty() => {
-                return Err(Error::Unsupported(format!(
-                    "{at}: a category axis without categories; ROOT needs a bin"
-                )));
-            }
-            AxisKind::CategoryInt { categories, .. } => (
-                counting(categories.len()),
-                categories
-                    .iter()
-                    .enumerate()
-                    .map(|(k, c)| (k + 1, c.to_string()))
-                    .collect(),
-            ),
-            AxisKind::Boolean => (counting(2), vec![]),
-        };
-        let title = axis_title(&axis.metadata);
-        Ok(RootAxis {
-            binning,
-            labels,
-            title,
-            bins: axis.bins(),
-            underflow: axis.underflow(),
-            overflow: axis.overflow(),
-        })
-    }
-
-    /// Whether both flow bins are there, as regular and variable axes may have them.
-    fn both_flows(&self) -> bool {
-        self.underflow && self.overflow
-    }
-
-    /// The UHI index along this axis of ROOT's bin `r` (0 underflow, `bins + 1` overflow), if it has one.
-    fn uhi_index(&self, r: usize, flow: bool) -> Option<usize> {
-        let under = self.underflow as usize;
-        match r {
-            0 => (flow && self.underflow).then_some(0),
-            r if r <= self.bins => Some(r - 1 + under),
-            _ => (flow && self.overflow).then_some(under + self.bins),
+            let (bins, min, max) = (*bins, *lower, *upper);
+            Ok((write::Axis::Fixed { bins, min, max }, vec![]))
         }
-    }
-}
-
-/// Fills `out` (already zeroed, in ROOT's global-bin order, x fastest, `bins + 2` per axis) from a UHI array
-/// (row-major, the axes' own flow bins) via `value_at(uhi_position)`; cells without a UHI cell, or flow cells when
-/// `flow` is false, stay 0.0.
-fn fill_root_cells(
-    out: &mut [f64],
-    axes: &[RootAxis],
-    extents: &[usize],
-    flow: bool,
-    value_at: impl Fn(usize) -> f64,
-) {
-    let mut r = vec![0usize; axes.len()];
-    for cell in out.iter_mut() {
-        let mut position = Some(0usize);
-        for (d, axis) in axes.iter().enumerate() {
-            position = position
-                .zip(axis.uhi_index(r[d], flow))
-                .map(|(p, i)| p * extents[d] + i);
+        AxisKind::Variable { edges, .. } => Ok((write::Axis::Variable(edges.clone()), vec![])),
+        AxisKind::CategoryStr { categories, .. } => labelled(categories.clone()),
+        AxisKind::CategoryInt { categories, .. } => {
+            labelled(categories.iter().map(i64::to_string).collect())
         }
-        if let Some(p) = position {
-            *cell = value_at(p);
-        }
-        for (d, axis) in axes.iter().enumerate() {
-            r[d] += 1;
-            if r[d] < axis.bins + 2 {
-                break;
-            }
-            r[d] = 0;
-        }
+        AxisKind::Boolean => Ok((counting(2), vec![])),
     }
-}
-
-/// Allocates and fills ROOT's global-bin cells from `value_at(uhi_position)`.
-fn root_cells_from(
-    axes: &[RootAxis],
-    extents: &[usize],
-    cells: usize,
-    flow: bool,
-    value_at: impl Fn(usize) -> f64,
-) -> Vec<f64> {
-    let mut out = vec![0.0; cells];
-    fill_root_cells(&mut out, axes, extents, flow, value_at);
-    out
-}
-
-/// The sum of squared deviations of a profile cell from its variance, as boost-histogram defines the variance:
-/// over `counts - 1` (`mean`), or `(w * w - w2) / w` (`weighted_mean`). Where that denominator is not positive or
-/// either value is not finite, the deviations are `0.0` (one fill deviates from its own mean by nothing, and
-/// non-finite variances never poison `fSumw2` or `fTsumwy2`).
-fn deviations(variance: f64, denominator: f64) -> f64 {
-    if variance.is_finite() && denominator > 0.0 && denominator.is_finite() {
-        variance * denominator
-    } else {
-        0.0
-    }
-}
-
-fn apply_axis_meta(h: &mut write::Histogram, axes: &[RootAxis]) {
-    for (d, a) in axes.iter().enumerate() {
-        h.labels[d] = a.labels.clone();
-    }
-    [h.x_title, h.y_title, h.z_title] =
-        [0, 1, 2].map(|d| axes.get(d).map(|a| a.title.clone()).unwrap_or_default());
 }
 
 /// `h` as an object for hep-root's writer, named `name`; see the [module](self) for the rules, and what is kept,
 /// dropped and refused.
 pub fn to_root(h: &Histogram, name: &str) -> Result<RootObject> {
+    use HistogramClass as C;
     h.validate()?;
     let dimension = h.axes.len();
     if !(1..=3).contains(&dimension) {
@@ -951,196 +591,107 @@ pub fn to_root(h: &Histogram, name: &str) -> Result<RootObject> {
             "a histogram of {dimension} axes; ROOT's histograms have 1 to 3"
         )));
     }
-    let axes = h
-        .axes
-        .iter()
-        .enumerate()
-        .map(|(i, a)| RootAxis::new(a, i))
-        .collect::<Result<Vec<_>>>()?;
-    let extents: Vec<usize> = h.axes.iter().map(Axis::extent).collect();
-    let cells = axes
-        .iter()
-        .try_fold(1usize, |n, a| n.checked_mul(a.bins + 2))
-        .filter(|&n| n <= i32::MAX as usize);
-    let Some(cells) = cells else {
+    let binnings = h.axes.iter().enumerate();
+    let (axes, labels): (Vec<_>, Vec<_>) = binnings
+        .map(|(i, a)| binning(a, &format!("axes[{i}]")))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let root_shape: Vec<usize> = h.axes.iter().map(|a| a.bins() + 2).collect();
+    let cells = cell_count(&root_shape);
+    if cells > i32::MAX as usize {
         return Err(Error::Unsupported(
             "more cells, underflow and overflow included, than a ROOT histogram holds (2^31 - 1)"
                 .into(),
         ));
-    };
+    }
     // hep-root writes an object of at most `MAX_OBJECT_SIZE` bytes, and its arrays take 8 bytes a cell each: an
     // object beyond that is refused here, before any array of it is made (an empty storage of 2^28 cells comes from
     // a file of a few hundred bytes).
-    let arrays = match h.storage.storage_type() {
-        StorageType::Int | StorageType::Double => 1,
-        StorageType::Weighted => 2,
-        StorageType::Mean => 3,
-        StorageType::WeightedMean => 4,
-    };
-    if cells
-        .checked_mul(8 * arrays)
-        .is_none_or(|bytes| bytes > write::MAX_OBJECT_SIZE)
-    {
+    let storage_type = h.storage.storage_type();
+    let arrays = storage_type.keys().len();
+    if cells.saturating_mul(8 * arrays) > write::MAX_OBJECT_SIZE {
         return Err(Error::Unsupported(format!(
             "{cells} cells in {arrays} arrays of 8 bytes a cell: more than the {} bytes hep-root writes in one object",
             write::MAX_OBJECT_SIZE
         )));
     }
-    let title = title(&h.metadata);
-    let storage_type = h.storage.storage_type();
-    use StorageType as T;
-    if matches!(storage_type, T::Mean | T::WeightedMean) {
-        let mut profile = match dimension {
-            1 => write::Profile::new(name, title.as_str(), axes[0].binning.clone()),
-            2 => write::Profile::new_2d(
-                name,
-                title.as_str(),
-                axes[0].binning.clone(),
-                axes[1].binning.clone(),
-            ),
-            3 => write::Profile::new_3d(
-                name,
-                title.as_str(),
-                axes[0].binning.clone(),
-                axes[1].binning.clone(),
-                axes[2].binning.clone(),
-            ),
-            _ => unreachable!("1 to 3 axes, checked above"),
-        };
-        apply_axis_meta(&mut profile.histogram, &axes);
-        match &h.storage {
-            Storage::Empty(_) => {
-                if storage_type == T::WeightedMean {
-                    profile.bin_sumw2 = vec![0.0; cells];
-                }
-                profile.histogram.entries = Some(0.0);
-            }
-            Storage::Mean {
-                counts: w,
-                values: means,
-                variances,
-            } => {
-                // Every UHI cell at its ROOT cell, flow bins included, as uproot writes a TProfile.
-                fill_root_cells(
-                    &mut profile.histogram.contents,
-                    &axes,
-                    &extents,
-                    true,
-                    |c| if w[c] == 0.0 { 0.0 } else { w[c] * means[c] },
-                );
-                fill_root_cells(&mut profile.histogram.sumw2, &axes, &extents, true, |c| {
-                    if w[c] == 0.0 {
-                        0.0
-                    } else {
-                        deviations(variances[c], w[c] - 1.0) + w[c] * (means[c] * means[c])
-                    }
-                });
-                fill_root_cells(&mut profile.bin_entries, &axes, &extents, true, |c| w[c]);
-                // fEntries as uproot sets it: the sum of weights of the bins, flow bins excluded.
-                profile.histogram.entries = Some(h.select(w, false).iter().sum());
-            }
-            Storage::WeightedMean {
-                sum_of_weights: w,
-                sum_of_weights_squared: w2,
-                values: means,
-                variances,
-            } => {
-                fill_root_cells(
-                    &mut profile.histogram.contents,
-                    &axes,
-                    &extents,
-                    true,
-                    |c| if w[c] == 0.0 { 0.0 } else { w[c] * means[c] },
-                );
-                fill_root_cells(&mut profile.histogram.sumw2, &axes, &extents, true, |c| {
-                    if w[c] == 0.0 {
-                        0.0
-                    } else {
-                        let denom = weighted_denominator(w[c], w2[c]);
-                        deviations(variances[c], denom) + w[c] * (means[c] * means[c])
-                    }
-                });
-                fill_root_cells(&mut profile.bin_entries, &axes, &extents, true, |c| w[c]);
-                profile.bin_sumw2 = root_cells_from(&axes, &extents, cells, true, |c| w2[c]);
-                profile.histogram.entries = Some(h.select(w, false).iter().sum());
-            }
-            _ => unreachable!("checked storage_type above"),
+    if let Storage::Int { values } = &h.storage {
+        // i64::MAX rounds to 2^63, which is not an i64: the comparison in i128 sees it.
+        if let Some(v) = values.iter().find(|&&v| (v as f64) as i128 != v as i128) {
+            return Err(Error::Unsupported(format!(
+                "the int value {v}: hep-root's writer passes contents through f64, which does not hold it exactly"
+            )));
         }
-        return Ok(RootObject::Profile(profile));
     }
-    let base = |class: [HistogramClass; 3]| {
-        let class = class[dimension - 1];
-        let mut out = match dimension {
-            1 => write::Histogram::new(class, name, title.as_str(), axes[0].binning.clone()),
-            2 => write::Histogram::new_2d(
-                class,
-                name,
-                title.as_str(),
-                axes[0].binning.clone(),
-                axes[1].binning.clone(),
-            ),
-            3 => write::Histogram::new_3d(
-                class,
-                name,
-                title.as_str(),
-                axes[0].binning.clone(),
-                axes[1].binning.clone(),
-                axes[2].binning.clone(),
-            ),
-            _ => unreachable!("1 to 3 axes, checked above"),
-        };
-        apply_axis_meta(&mut out, &axes);
+    let is_profile = matches!(storage_type, StorageType::Mean | StorageType::WeightedMean);
+    // uproot keeps the flow cells of a histogram only when every axis has both (otherwise all are 0), and those of a
+    // profile always.
+    let flow = is_profile || h.axes.iter().all(|a| a.underflow() && a.overflow());
+    let shape = h.shape(flow);
+    let strides = column_major(&root_shape);
+    // Where the first cell goes: past ROOT's underflow along each axis whose underflow is not kept.
+    let first = h.axes.iter().zip(&strides);
+    let first = first.map(|(a, stride)| !(flow && a.underflow()) as usize * stride);
+    let first = first.sum();
+    // The cells of `h`, given in its order, where ROOT has them.
+    let place = |cells_of_h: Vec<f64>| {
+        let mut out = vec![0.0; cells];
+        let mut next = cells_of_h.into_iter();
+        walk(&shape, &strides, first, &mut |cell| {
+            out[cell] = next.next().unwrap_or(0.0)
+        });
         out
     };
-    // uproot keeps the flow cells only when every axis has both; otherwise all are 0.
-    let flow = axes.iter().all(RootAxis::both_flows);
-    let classes_d = [
-        HistogramClass::TH1D,
-        HistogramClass::TH2D,
-        HistogramClass::TH3D,
-    ];
-    let mut out = match &h.storage {
-        Storage::Int { values } => {
-            // i64::MAX rounds to 2^63, which is not an i64: the comparison in i128 sees it.
-            if let Some(v) = values.iter().find(|&&v| (v as f64) as i128 != v as i128) {
-                return Err(Error::Unsupported(format!("the int value {v}: hep-root's writer passes contents through f64, which does not hold it exactly")));
-            }
-            let mut out = base([
-                HistogramClass::TH1L,
-                HistogramClass::TH2L,
-                HistogramClass::TH3L,
-            ]);
-            fill_root_cells(&mut out.contents, &axes, &extents, flow, |c| {
-                values[c] as f64
-            });
-            out
-        }
-        Storage::Empty(T::Int) => base([
-            HistogramClass::TH1L,
-            HistogramClass::TH2L,
-            HistogramClass::TH3L,
-        ]),
-        Storage::Double { values } => {
-            let mut out = base(classes_d);
-            fill_root_cells(&mut out.contents, &axes, &extents, flow, |c| values[c]);
-            out
-        }
-        Storage::Weighted { values, variances } => {
-            let mut out = base(classes_d);
-            fill_root_cells(&mut out.contents, &axes, &extents, flow, |c| values[c]);
-            out.sumw2 = root_cells_from(&axes, &extents, cells, flow, |c| variances[c]);
-            out
-        }
-        Storage::Empty(T::Weighted) => {
-            let mut out = base(classes_d);
-            out.sumw2 = vec![0.0; cells];
-            out
-        }
-        _ => base(classes_d),
+    let class = match storage_type {
+        StorageType::Int => [C::TH1L, C::TH2L, C::TH3L],
+        _ => [C::TH1D, C::TH2D, C::TH3D],
     };
-    // fEntries as uproot sets it: the sum of every cell written, flow cells included.
-    out.entries = Some(out.contents.iter().sum());
-    Ok(RootObject::Histogram(out))
+    let title = h.label().or(h.name()).unwrap_or_default();
+    let mut out = write::Histogram::new(class[dimension - 1], name, title, axes[0].clone());
+    let mut titles = h.axes.iter().map(axis_title);
+    [out.x_title, out.y_title, out.z_title] = [(); 3].map(|()| titles.next().unwrap_or_default());
+    for (of_axis, labels) in out.labels.iter_mut().zip(labels) {
+        *of_axis = labels;
+    }
+    out.axes = axes;
+    let values = h.values(flow);
+    let variances = h.variances(flow);
+    if !is_profile {
+        out.contents = place(values);
+        out.sumw2 = variances.map(place).unwrap_or_default();
+        // fEntries as uproot sets it: the sum of every cell written, flow cells included.
+        out.entries = Some(out.contents.iter().sum());
+        return Ok(RootObject::Histogram(out));
+    }
+    let weights = |flow: bool| h.counts(flow).or_else(|| h.sum_of_weights(flow));
+    let (w, w2) = (
+        weights(true).unwrap_or_default(),
+        h.sum_of_weights_squared(true),
+    );
+    let (mut sum_wy, mut sum_wy2) = (values, variances.unwrap_or_default());
+    for (c, &w) in w.iter().enumerate() {
+        let (mean, variance) = (sum_wy[c], sum_wy2[c]);
+        let denominator = match &w2 {
+            Some(w2) => weighted_denominator(w, w2[c]),
+            None => w - 1.0,
+        };
+        (sum_wy[c], sum_wy2[c]) = if w == 0.0 {
+            (0.0, 0.0)
+        } else {
+            let deviations = deviations(variance, denominator);
+            (w * mean, deviations + w * (mean * mean))
+        };
+    }
+    out.contents = place(sum_wy);
+    out.sumw2 = place(sum_wy2);
+    // fEntries as uproot sets it: the sum of weights of the bins, flow bins excluded.
+    out.entries = weights(false).map(|w| w.iter().sum());
+    let mut profile = write::Profile::new(name, title, write::Axis::Variable(vec![0.0, 1.0]));
+    profile.histogram = out;
+    profile.bin_entries = place(w);
+    profile.bin_sumw2 = w2.map(place).unwrap_or_default();
+    Ok(RootObject::Profile(profile))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1185,162 +736,105 @@ fn is_uhi_rntuple(ntuple: &RNTuple) -> bool {
         })
 }
 
-struct RntupleArrays<'a, S: ByteSource> {
-    file: &'a RootFile<S>,
-    ntuple: &'a RNTuple,
-    loaded: HashSet<String>,
-}
-
-impl<S: ByteSource> Arrays for RntupleArrays<'_, S> {
-    fn flat_arrays(&self) -> bool {
-        true
+/// The one entry of the RNTuple field `path`, a flat vector of numbers.
+fn vector(field: FieldData, path: &str, at: &str) -> Result<Array> {
+    let bad = |what: &str| invalid(at, format!("RNTuple field {path:?} {what}"));
+    let FieldData::Collection { offsets, items } = field else {
+        return Err(bad("must be a 1D collection of numbers"));
+    };
+    let &[0, length] = &offsets[..] else {
+        return Err(bad("has unexpected collection offsets"));
+    };
+    let FieldData::Values(values) = *items else {
+        return Err(bad("must hold numeric values"));
+    };
+    let held = values.len();
+    if held as u64 != length {
+        return Err(bad(&format!("holds {held} values for offset {length}")));
     }
-
-    fn load(&mut self, path: &str, at: &str) -> Result<Array> {
-        if !self.loaded.insert(path.to_string()) {
-            return Err(invalid(
-                at,
-                format!("the RNTuple field {path:?} is referenced by an earlier key too"),
-            ));
-        }
-        if !self.ntuple.top_fields().iter().any(|f| f.name == path) {
-            return Err(invalid(at, format!("the RNTuple has no field {path:?}")));
-        }
-        let data = self.file.read_field(self.ntuple, path, 0, 1)?;
-        let FieldData::Collection { offsets, items } = data else {
-            return Err(invalid(
-                at,
-                format!("RNTuple field {path:?} must be a 1D collection of numbers"),
-            ));
-        };
-        if offsets.len() != 2 || offsets[0] != 0 {
-            return Err(invalid(
-                at,
-                format!("RNTuple field {path:?} has unexpected collection offsets"),
-            ));
-        }
-        let expected_len = usize::try_from(offsets[1])
-            .map_err(|_| invalid(at, format!("RNTuple field {path:?} length overflows")))?;
-        let FieldData::Values(values) = *items else {
-            return Err(invalid(
-                at,
-                format!("RNTuple field {path:?} must hold numeric values"),
-            ));
-        };
-        if values.len() != expected_len {
-            return Err(invalid(
-                at,
-                format!(
-                    "RNTuple field {path:?} holds {} values for offset {expected_len}",
-                    values.len()
-                ),
-            ));
-        }
-        if expected_len > MAX_CELLS.saturating_mul(MAX_AXES) {
-            return Err(invalid(
-                at,
-                format!("RNTuple field {path:?} holds {expected_len} values, exceeding limits"),
-            ));
-        }
-        let numbers = values_to_numbers(&values, path, at)?;
-        Ok(Array {
-            shape: vec![expected_len],
-            numbers,
-        })
+    if held > MAX_CELLS.saturating_mul(MAX_AXES) {
+        return Err(bad(&format!("holds {held} values, exceeding limits")));
     }
-}
-
-fn values_to_numbers(values: &Values, field: &str, at: &str) -> Result<Numbers> {
-    Ok(match values.kind {
-        Kind::F64 => Numbers::Float(values.to_f64_vec()?),
-        Kind::F32 => Numbers::Float(values.to_f32_vec()?.into_iter().map(f64::from).collect()),
-        Kind::I64 => Numbers::Int(values.to_i64_vec()?),
-        Kind::I32 => Numbers::Int(values.to_i32_vec()?.into_iter().map(i64::from).collect()),
-        Kind::I16 => Numbers::Int(values.to_i16_vec()?.into_iter().map(i64::from).collect()),
-        Kind::I8 => Numbers::Int(values.to_i8_vec()?.into_iter().map(i64::from).collect()),
-        Kind::U32 => Numbers::Int(values.to_u32_vec()?.into_iter().map(i64::from).collect()),
-        Kind::U16 => Numbers::Int(values.to_u16_vec()?.into_iter().map(i64::from).collect()),
-        Kind::U8 => Numbers::Int(values.to_u8_vec()?.into_iter().map(i64::from).collect()),
-        Kind::U64 => {
-            let words = values.to_u64_vec()?;
-            if words.iter().all(|&w| w <= i64::MAX as u64) {
-                Numbers::Int(words.into_iter().map(|w| w as i64).collect())
-            } else {
-                // Beyond i64: kept as nearest f64, which an int storage then refuses as out of range.
-                Numbers::Float(words.into_iter().map(|w| w as f64).collect())
-            }
-        }
+    let kind = match values.kind {
+        Kind::F64 => "f8",
+        Kind::F32 => "f4",
+        Kind::I64 => "i8",
+        Kind::I32 => "i4",
+        Kind::I16 => "i2",
+        Kind::I8 => "i1",
+        Kind::U64 => "u8",
+        Kind::U32 => "u4",
+        Kind::U16 => "u2",
+        Kind::U8 => "u1",
         Kind::Bool => {
             return Err(Error::Unsupported(format!(
-                "{at}: RNTuple field {field:?} holds booleans, not numbers"
+                "{at}: RNTuple field {path:?} holds booleans, not numbers"
             )))
         }
+    };
+    Ok(Array {
+        shape: vec![held],
+        numbers: npy::decode(&values.bytes, kind, false),
     })
 }
 
-fn read_rntuple_from_at<S: ByteSource>(
+/// The histogram of an RNTuple; `at` names it in errors, and `budget` is what the sparse storages of the file may
+/// still fill in.
+fn read_one<S: ByteSource>(
     file: &RootFile<S>,
     ntuple: &RNTuple,
     at: &str,
-    budget: &mut Budget,
+    budget: &mut usize,
 ) -> Result<Histogram> {
     if ntuple.entries != 1 {
-        return Err(invalid(
-            at,
-            format!("a UHI RNTuple must have 1 entry, not {}", ntuple.entries),
-        ));
+        let reason = format!("a UHI RNTuple must have 1 entry, not {}", ntuple.entries);
+        return Err(invalid(at, reason));
     }
-    if !ntuple.top_fields().iter().any(|f| f.name == "uhi") {
+    let has_field = |name: &str| ntuple.top_fields().iter().any(|f| f.name == name);
+    if !has_field("uhi") {
         return Err(invalid(at, "the RNTuple has no \"uhi\" field"));
     }
-    let uhi_at = join(at, "uhi");
-    let uhi_data = file.read_field(ntuple, "uhi", 0, 1)?;
-    let FieldData::Strings { offsets, bytes } = uhi_data else {
-        return Err(invalid(
-            &uhi_at,
-            "the \"uhi\" field must be a string (std::string)",
-        ));
+    let bad = |what: &str| invalid(join(at, "uhi"), format!("the \"uhi\" {what}"));
+    let FieldData::Strings { offsets, bytes } = file.read_field(ntuple, "uhi", 0, 1)? else {
+        return Err(bad("field must be a string (std::string)"));
     };
-    let (Some(&start), Some(&end)) = (offsets.first(), offsets.get(1)) else {
-        return Err(invalid(&uhi_at, "the \"uhi\" field has no entry"));
+    let &[start, end, ..] = &offsets[..] else {
+        return Err(bad("field has no entry"));
     };
-    let (start, end) = (
-        usize::try_from(start)
-            .map_err(|_| invalid(&uhi_at, "the \"uhi\" string start offset overflows"))?,
-        usize::try_from(end)
-            .map_err(|_| invalid(&uhi_at, "the \"uhi\" string end offset overflows"))?,
-    );
-    let slice = bytes
-        .get(start..end)
-        .ok_or_else(|| invalid(&uhi_at, "the \"uhi\" string offsets run past its bytes"))?;
-    let text = std::str::from_utf8(slice)
-        .map_err(|_| invalid(&uhi_at, "the \"uhi\" field is not UTF-8 text"))?;
-    let mut value = json::parse(text).map_err(|e| match e {
-        Error::Json(e) => invalid(at, format!("JSON syntax: {e}")),
-        other => other,
-    })?;
-    let mut arrays = RntupleArrays {
-        file,
-        ntuple,
-        loaded: HashSet::new(),
+    let range = usize::try_from(start).ok().zip(usize::try_from(end).ok());
+    let text = range
+        .and_then(|(start, end)| bytes.get(start..end))
+        .ok_or_else(|| bad("string offsets run past its bytes"))?;
+    let text = std::str::from_utf8(text).map_err(|_| bad("field is not UTF-8 text"))?;
+    let value = tree::parse(text).map_err(|e| invalid(at, format!("JSON syntax: {e}")))?;
+    let mut loaded = HashSet::new();
+    let load = &mut |path: &str, at: &str| {
+        if !loaded.insert(path.to_string()) {
+            let reason = format!("the RNTuple field {path:?} is referenced by an earlier key too");
+            return Err(invalid(at, reason));
+        }
+        if !has_field(path) {
+            return Err(invalid(at, format!("the RNTuple has no field {path:?}")));
+        }
+        vector(file.read_field(ntuple, path, 0, 1)?, path, at)
     };
-    let prefix = if at.is_empty() {
-        String::new()
-    } else {
-        format!("{at}:")
+    let within = match at {
+        "" => String::new(),
+        at => format!("{at}:"),
     };
-    json::histogram(&mut value, &prefix, &mut arrays, budget)
+    let flat = true;
+    json::histogram(value, &within, &mut Source { load, flat, budget })
 }
 
 /// Reads one UHI histogram stored as a Format 1.0 `ROOT::RNTuple` at `path` (e.g. `"h"` or `"dir/h"`).
 pub fn read_rntuple<S: ByteSource>(file: &RootFile<S>, path: &str) -> Result<Histogram> {
     let ntuple = file.rntuple_at(path)?;
-    read_rntuple_from_at(file, &ntuple, path, &mut Budget::new())
+    read_one(file, &ntuple, path, &mut { MAX_CELLS })
 }
 
 /// Reads one UHI histogram from an already-opened Format 1.0 `ROOT::RNTuple`.
 pub fn read_rntuple_from<S: ByteSource>(file: &RootFile<S>, ntuple: &RNTuple) -> Result<Histogram> {
-    read_rntuple_from_at(file, ntuple, &ntuple.name, &mut Budget::new())
+    read_one(file, ntuple, &ntuple.name, &mut { MAX_CELLS })
 }
 
 /// Discovers and reads every UHI `ROOT::RNTuple` in `file`, recursively through directories, keyed by path
@@ -1348,34 +842,26 @@ pub fn read_rntuple_from<S: ByteSource>(file: &RootFile<S>, ntuple: &RNTuple) ->
 /// and all other ROOT objects are skipped.
 pub fn read_rntuples<S: ByteSource>(file: &RootFile<S>) -> Result<BTreeMap<String, Histogram>> {
     let mut out = BTreeMap::new();
-    let mut budget = Budget::new();
-    let mut pending = vec![String::new()];
-    let mut visited_dirs = HashSet::new();
-    while let Some(path) = pending.pop() {
-        let keys = if path.is_empty() {
-            file.keys().to_vec()
-        } else {
-            file.directory_keys_at(&path)?
-        };
+    let mut budget = MAX_CELLS;
+    let mut pending = vec![(String::new(), file.keys().to_vec())];
+    let mut visited = HashSet::new();
+    while let Some((directory, keys)) = pending.pop() {
         for key in hep_root::file::latest_cycles(&keys) {
-            let full = if path.is_empty() {
-                key.name.clone()
-            } else {
-                format!("{path}/{}", key.name)
+            let path = match directory.as_str() {
+                "" => key.name.clone(),
+                directory => format!("{directory}/{}", key.name),
             };
             match classify(&key.class_name) {
-                ObjectKind::Directory => {
-                    if visited_dirs.insert(key.seek_key) {
-                        pending.push(full);
-                    }
+                ObjectKind::Directory if visited.insert(key.seek_key) => {
+                    let keys = file.directory_keys_at(&path)?;
+                    pending.push((path, keys));
                 }
                 ObjectKind::RNTuple if key.class_name == "ROOT::RNTuple" => {
                     let ntuple = file.rntuple(key)?;
-                    if !is_uhi_rntuple(&ntuple) {
-                        continue;
+                    if is_uhi_rntuple(&ntuple) {
+                        let h = read_one(file, &ntuple, &path, &mut budget)?;
+                        out.insert(path, h);
                     }
-                    let h = read_rntuple_from_at(file, &ntuple, &full, &mut budget)?;
-                    out.insert(full, h);
                 }
                 _ => {}
             }
@@ -1390,109 +876,56 @@ pub fn read_rntuple_file(path: impl AsRef<Path>) -> Result<BTreeMap<String, Hist
     read_rntuples(&file)
 }
 
-struct RntupleSink {
-    fields: Vec<(String, FieldSpec, FieldData)>,
-}
-
-impl RntupleSink {
-    fn push_field(&mut self, name: String, array: ArrayRef<'_>) {
-        let (spec, values) = match array {
-            ArrayRef::Int(v) => {
-                let mut bytes = Vec::with_capacity(v.len() * 8);
-                for &x in v {
-                    bytes.extend_from_slice(&x.to_le_bytes());
-                }
-                (
-                    FieldSpec::vector(FieldSpec::I64),
-                    Values {
-                        kind: Kind::I64,
-                        bytes,
-                        counts: None,
-                    },
-                )
-            }
-            ArrayRef::Float(v) => {
-                let mut bytes = Vec::with_capacity(v.len() * 8);
-                for &x in v {
-                    bytes.extend_from_slice(&x.to_le_bytes());
-                }
-                (
-                    FieldSpec::vector(FieldSpec::F64),
-                    Values {
-                        kind: Kind::F64,
-                        bytes,
-                        counts: None,
-                    },
-                )
-            }
-        };
-        let len = array.len() as u64;
-        let data = FieldData::Collection {
-            offsets: vec![0, len],
-            items: Box::new(FieldData::Values(values)),
-        };
-        self.fields.push((name, spec, data));
-    }
-}
-
-impl ArraySink for RntupleSink {
-    fn storage_array(
-        &mut self,
-        out: &mut String,
-        key: &str,
-        _shape: &[usize],
-        array: ArrayRef<'_>,
-    ) {
-        json::push_string(out, key);
-        self.push_field(key.to_string(), array);
-    }
-
-    fn axis_array(
-        &mut self,
-        out: &mut String,
-        axis_index: usize,
-        key: &str,
-        _shape: &[usize],
-        array: ArrayRef<'_>,
-    ) {
-        let field = format!("axis_{axis_index}_{key}");
-        json::push_string(out, &field);
-        self.push_field(field, array);
-    }
-}
-
-fn prepare_rntuple(h: &Histogram, sparse: bool) -> (RNTupleSchema, Vec<FieldData>) {
-    let mut uhi_json = String::new();
-    let mut sink = RntupleSink { fields: Vec::new() };
-    json::write_histogram_sink(&mut uhi_json, h, &mut sink, sparse);
+/// The fields that hold a histogram (its JSON, then each array), and their one entry.
+fn fields(h: &Histogram, sparse: bool) -> (RNTupleSchema, Vec<FieldData>) {
     let mut schema = RNTupleSchema::new().field("uhi", FieldSpec::String);
-    let uhi_bytes = uhi_json.into_bytes();
-    let mut columns = Vec::with_capacity(1 + sink.fields.len());
-    columns.push(FieldData::Strings {
-        offsets: vec![0, uhi_bytes.len() as u64],
-        bytes: uhi_bytes,
-    });
-    for (name, spec, data) in sink.fields {
-        schema.add_field(name, spec);
-        columns.push(data);
-    }
-    (schema, columns)
+    let mut arrays = Vec::new();
+    let mut text = String::new();
+    json::write_histogram(
+        &mut text,
+        h,
+        sparse,
+        &mut |out, axis, key, _shape, array| {
+            let field = match axis {
+                Some(i) => format!("axis_{i}_{key}"),
+                None => key.to_string(),
+            };
+            json::push_string(out, &field);
+            let (spec, kind) = match array {
+                ArrayRef::Int(_) => (FieldSpec::I64, Kind::I64),
+                ArrayRef::Float(_) => (FieldSpec::F64, Kind::F64),
+            };
+            schema.add_field(field, FieldSpec::vector(spec));
+            let mut bytes = Vec::new();
+            array.write_le_bytes(&mut bytes);
+            let counts = None;
+            arrays.push(FieldData::Collection {
+                offsets: vec![0, array.len() as u64],
+                items: Box::new(FieldData::Values(Values {
+                    kind,
+                    bytes,
+                    counts,
+                })),
+            });
+        },
+    );
+    let bytes = text.into_bytes();
+    let offsets = vec![0, bytes.len() as u64];
+    arrays.insert(0, FieldData::Strings { offsets, bytes });
+    (schema, arrays)
 }
 
-fn split_rntuple_path<'a>(
-    name: &'a str,
-    names: &mut HashSet<String>,
-) -> Result<(&'a str, &'a str)> {
-    if name.is_empty() || name.split('/').any(str::is_empty) {
-        return Err(invalid("", format!("{name:?} is not a valid RNTuple path")));
-    }
-    if !names.insert(name.to_string()) {
-        return Err(invalid("", format!("the name {name:?} is given twice")));
-    }
-    Ok(match name.rsplit_once('/') {
-        Some((dir, leaf)) => (dir, leaf),
-        None => ("", name),
-    })
+/// Writes a file of one histogram with the RNTuple writer that `create` makes.
+fn write_one<W: Write + Seek>(
+    h: &Histogram,
+    options: &RntupleOptions,
+    create: impl FnOnce(RNTupleSchema, RNTupleWriteOptions) -> Result<RNTupleFileWriter<W>, WriteError>,
+) -> Result<W> {
+    h.validate()?;
+    let (schema, columns) = fields(h, options.sparse);
+    let mut ntuple = create(schema, options.write_options.clone())?;
+    ntuple.fill_batch(&columns)?;
+    Ok(ntuple.finish()?)
 }
 
 /// Writes one UHI histogram as a Format 1.0 `ROOT::RNTuple` named `name` into a standalone ROOT file on `writer`,
@@ -1503,17 +936,9 @@ pub fn write_rntuple<W: Write + Seek>(
     histogram: &Histogram,
     options: &RntupleOptions,
 ) -> Result<W> {
-    histogram.validate()?;
-    let (schema, columns) = prepare_rntuple(histogram, options.sparse);
-    let mut rnt = RNTupleFileWriter::new(
-        writer,
-        "uhi.root",
-        name,
-        schema,
-        options.write_options.clone(),
-    )?;
-    rnt.fill_batch(&columns)?;
-    Ok(rnt.finish()?)
+    write_one(histogram, options, |schema, options| {
+        RNTupleFileWriter::new(writer, "uhi.root", name, schema, options)
+    })
 }
 
 /// Writes one UHI histogram as a Format 1.0 `ROOT::RNTuple` named `name` into a new ROOT file at `path`.
@@ -1523,11 +948,10 @@ pub fn write_rntuple_file(
     histogram: &Histogram,
     options: &RntupleOptions,
 ) -> Result<()> {
-    histogram.validate()?;
-    let (schema, columns) = prepare_rntuple(histogram, options.sparse);
-    let mut rnt = RNTupleFileWriter::create(path, name, schema, options.write_options.clone())?;
-    rnt.fill_batch(&columns)?;
-    rnt.finish()?.flush()?;
+    write_one(histogram, options, |schema, options| {
+        RNTupleFileWriter::create(path, name, schema, options)
+    })?
+    .flush()?;
     Ok(())
 }
 
@@ -1539,23 +963,29 @@ pub fn write_rntuples<'a, W: Write + Seek, N: AsRef<str>>(
     histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
     options: &RntupleOptions,
 ) -> Result<W> {
-    let mut file_opts = write::Options::default();
-    file_opts.compression = options.write_options.compression;
-    file_opts.time = options.write_options.time;
-    file_opts.uuid = options.write_options.uuid;
-    let mut fw = write::FileWriter::new(writer, file_name, &file_opts)?;
+    let mut file_options = write::Options::default();
+    file_options.compression = options.write_options.compression;
+    file_options.time = options.write_options.time;
+    file_options.uuid = options.write_options.uuid;
+    let mut file = write::FileWriter::new(writer, file_name, &file_options)?;
     let mut names = HashSet::new();
     for (name, h) in histograms {
         let name = name.as_ref();
-        let (dir, leaf) = split_rntuple_path(name, &mut names)?;
-        h.validate()
-            .map_err(|e| json::prefixed(e, &format!("[{name:?}]")))?;
-        let (schema, columns) = prepare_rntuple(h, options.sparse);
-        let mut stream = fw.create_rntuple(dir, leaf, schema, options.write_options.clone())?;
-        stream.fill_batch(&columns)?;
-        stream.finish()?;
+        if name.split('/').any(str::is_empty) {
+            return Err(invalid("", format!("{name:?} is not a valid RNTuple path")));
+        }
+        if !names.insert(name.to_string()) {
+            return Err(invalid("", format!("the name {name:?} is given twice")));
+        }
+        h.validate().map_err(|e| e.within(&format!("[{name:?}]")))?;
+        let (directory, leaf) = name.rsplit_once('/').unwrap_or(("", name));
+        let (schema, columns) = fields(h, options.sparse);
+        let mut ntuple =
+            file.create_rntuple(directory, leaf, schema, options.write_options.clone())?;
+        ntuple.fill_batch(&columns)?;
+        ntuple.finish()?;
     }
-    Ok(fw.finish()?)
+    Ok(file.finish()?)
 }
 
 /// Writes named UHI histograms as Format 1.0 `ROOT::RNTuple` objects into a new ROOT file at `path`.

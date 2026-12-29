@@ -7,7 +7,7 @@ pub enum Error {
     /// Input that does not follow the UHI schema, or a histogram whose parts do not fit together: `at` is where
     /// (`axes[1].edges`, `storage.values`, preceded by the histogram's name or zip entry when there is one) and
     /// `reason` why.
-    #[error("{}{reason}", if at.is_empty() { String::new() } else { format!("{at}: ") })]
+    #[error("{at}{}{reason}", if at.is_empty() { "" } else if at.ends_with(':') { " " } else { ": " })]
     Invalid { at: String, reason: String },
     /// Something valid that this crate does not read, write or convert, named.
     #[error("unsupported: {0}")]
@@ -32,6 +32,16 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl Error {
+    /// This error with `prefix` before its place: what a part reports of itself, in the whole.
+    pub(crate) fn within(self, prefix: &str) -> Error {
+        match self {
+            Error::Invalid { at, reason } => invalid(join(prefix, &at), reason),
+            other => other,
+        }
+    }
+}
+
 pub(crate) fn invalid(at: impl Into<String>, reason: impl Into<String>) -> Error {
     Error::Invalid {
         at: at.into(),
@@ -42,7 +52,7 @@ pub(crate) fn invalid(at: impl Into<String>, reason: impl Into<String>) -> Error
 /// `at` and `key` joined as a path: `axes[0]` and `edges` give `axes[0].edges`; after a zip entry's `h.json:`,
 /// no dot.
 pub(crate) fn join(at: &str, key: &str) -> String {
-    if at.is_empty() || at.ends_with(':') {
+    if at.is_empty() || at.ends_with(':') || key.is_empty() {
         format!("{at}{key}")
     } else {
         format!("{at}.{key}")

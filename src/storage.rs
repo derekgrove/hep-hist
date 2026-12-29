@@ -43,14 +43,20 @@ impl StorageType {
     }
 
     pub(crate) fn from_name(name: &str) -> Option<StorageType> {
-        Some(match name {
-            "int" => StorageType::Int,
-            "double" => StorageType::Double,
-            "weighted" => StorageType::Weighted,
-            "mean" => StorageType::Mean,
-            "weighted_mean" => StorageType::WeightedMean,
-            _ => return None,
-        })
+        use StorageType::*;
+        [Int, Double, Weighted, Mean, WeightedMean]
+            .into_iter()
+            .find(|t| t.name() == name)
+    }
+
+    /// What the array `key` holds in a cell without fills: 0, but NaN for the `variances` of a `weighted_mean`
+    /// storage, as boost-histogram gives them.
+    pub(crate) fn empty_cell(self, key: &str) -> f64 {
+        if self == StorageType::WeightedMean && key == "variances" {
+            f64::NAN
+        } else {
+            0.0
+        }
     }
 }
 
@@ -95,6 +101,12 @@ pub enum ArrayRef<'a> {
     Float(&'a [f64]),
 }
 
+/// One array of a storage, to fill in.
+pub(crate) enum ArrayMut<'a> {
+    Int(&'a mut Vec<i64>),
+    Float(&'a mut Vec<f64>),
+}
+
 impl ArrayRef<'_> {
     pub fn len(&self) -> usize {
         match self {
@@ -106,6 +118,60 @@ impl ArrayRef<'_> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    fn eq_bits(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ArrayRef::Float(a), ArrayRef::Float(b)) => slice_f64_eq_bits(a, b),
+            _ => self == other,
+        }
+    }
+
+    /// Appends the numbers to `out`, 8 little-endian bytes each.
+    pub(crate) fn write_le_bytes(&self, out: &mut Vec<u8>) {
+        out.reserve(8 * self.len());
+        match self {
+            ArrayRef::Int(a) => a.iter().for_each(|x| out.extend(x.to_le_bytes())),
+            ArrayRef::Float(a) => a.iter().for_each(|x| out.extend(x.to_le_bytes())),
+        }
+    }
+}
+
+/// The arrays of a borrowed storage under their schema keys, each as an `$array` (`ArrayRef` or `ArrayMut`).
+macro_rules! arrays_of {
+    ($storage:expr, $array:ident) => {
+        match $storage {
+            Storage::Empty(_) => vec![],
+            Storage::Int { values } => vec![("values", $array::Int(values))],
+            Storage::Double { values } => vec![("values", $array::Float(values))],
+            Storage::Weighted { values, variances } => vec![
+                ("values", $array::Float(values)),
+                ("variances", $array::Float(variances)),
+            ],
+            Storage::Mean {
+                counts,
+                values,
+                variances,
+            } => vec![
+                ("counts", $array::Float(counts)),
+                ("values", $array::Float(values)),
+                ("variances", $array::Float(variances)),
+            ],
+            Storage::WeightedMean {
+                sum_of_weights,
+                sum_of_weights_squared,
+                values,
+                variances,
+            } => vec![
+                ("sum_of_weights", $array::Float(sum_of_weights)),
+                (
+                    "sum_of_weights_squared",
+                    $array::Float(sum_of_weights_squared),
+                ),
+                ("values", $array::Float(values)),
+                ("variances", $array::Float(variances)),
+            ],
+        }
+    };
 }
 
 impl Storage {
@@ -162,91 +228,47 @@ impl Storage {
 
     /// Bit-exact equality: all `NaN` floats compare equal and non-NaN floats are compared by `to_bits()`.
     pub fn eq_bits(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Storage::Empty(a), Storage::Empty(b)) => a == b,
-            (Storage::Int { values: a }, Storage::Int { values: b }) => a == b,
-            (Storage::Double { values: a }, Storage::Double { values: b }) => {
-                slice_f64_eq_bits(a, b)
-            }
-            (
-                Storage::Weighted {
-                    values: av,
-                    variances: ae,
-                },
-                Storage::Weighted {
-                    values: bv,
-                    variances: be,
-                },
-            ) => slice_f64_eq_bits(av, bv) && slice_f64_eq_bits(ae, be),
-            (
-                Storage::Mean {
-                    counts: ac,
-                    values: av,
-                    variances: ae,
-                },
-                Storage::Mean {
-                    counts: bc,
-                    values: bv,
-                    variances: be,
-                },
-            ) => {
-                slice_f64_eq_bits(ac, bc) && slice_f64_eq_bits(av, bv) && slice_f64_eq_bits(ae, be)
-            }
-            (
-                Storage::WeightedMean {
-                    sum_of_weights: aw,
-                    sum_of_weights_squared: aw2,
-                    values: av,
-                    variances: ae,
-                },
-                Storage::WeightedMean {
-                    sum_of_weights: bw,
-                    sum_of_weights_squared: bw2,
-                    values: bv,
-                    variances: be,
-                },
-            ) => {
-                slice_f64_eq_bits(aw, bw)
-                    && slice_f64_eq_bits(aw2, bw2)
-                    && slice_f64_eq_bits(av, bv)
-                    && slice_f64_eq_bits(ae, be)
-            }
-            _ => false,
-        }
+        self.storage_type() == other.storage_type()
+            && self.is_empty() == other.is_empty()
+            && self
+                .arrays()
+                .iter()
+                .zip(other.arrays())
+                .all(|((_, a), (_, b))| a.eq_bits(&b))
     }
 
     /// Each array with its schema key, in the order of `StorageType::keys`; none for an empty storage.
     pub fn arrays(&self) -> Vec<(&'static str, ArrayRef<'_>)> {
-        use ArrayRef::Float;
-        match self {
-            Storage::Empty(_) => vec![],
-            Storage::Int { values } => vec![("values", ArrayRef::Int(values))],
-            Storage::Double { values } => vec![("values", Float(values))],
-            Storage::Weighted { values, variances } => {
-                vec![("values", Float(values)), ("variances", Float(variances))]
-            }
-            Storage::Mean {
-                counts,
-                values,
-                variances,
-            } => {
-                vec![
-                    ("counts", Float(counts)),
-                    ("values", Float(values)),
-                    ("variances", Float(variances)),
-                ]
-            }
-            Storage::WeightedMean {
-                sum_of_weights,
-                sum_of_weights_squared,
-                values,
-                variances,
-            } => vec![
-                ("sum_of_weights", Float(sum_of_weights)),
-                ("sum_of_weights_squared", Float(sum_of_weights_squared)),
-                ("values", Float(values)),
-                ("variances", Float(variances)),
-            ],
-        }
+        arrays_of!(self, ArrayRef)
+    }
+
+    /// As [`arrays`](Storage::arrays), to fill in.
+    pub(crate) fn arrays_mut(&mut self) -> Vec<(&'static str, ArrayMut<'_>)> {
+        arrays_of!(self, ArrayMut)
+    }
+}
+
+/// What a `weighted_mean` cell's sum of squared deviations is divided by to give its variance: `Σw - Σw² / Σw`,
+/// computed as `(w * w - w2) / w` so that a single fill (`w2 == w * w`) gives exactly 0 instead of the rounding noise
+/// of non-dyadic weights.
+pub(crate) fn weighted_denominator(w: f64, w2: f64) -> f64 {
+    let ww = w * w;
+    if w == 0.0 {
+        0.0
+    } else if ww.is_finite() {
+        (ww - w2) / w
+    } else {
+        w - w2 / w
+    }
+}
+
+/// The sum of squared deviations of a profile's cell from its variance, whose `denominator` is `counts - 1` (`mean`)
+/// or [`weighted_denominator`] (`weighted_mean`). Where that is not positive or either is not finite it is 0: one
+/// fill does not deviate from its own mean, and a non-finite variance must not spread to the cells it is added to.
+pub(crate) fn deviations(variance: f64, denominator: f64) -> f64 {
+    if variance.is_finite() && denominator > 0.0 && denominator.is_finite() {
+        variance * denominator
+    } else {
+        0.0
     }
 }
