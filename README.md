@@ -203,8 +203,8 @@ cargo test --doc --all-features --locked
 | `tests/zip.rs` | Stored & pure-Rust Deflate (`zlib-rs`), sparse ZIP, CRC32 verification, central-directory validation, selective `ZipReader`, 4 zip-bomb defenses |
 | `tests/python.rs` | 95-histogram `boost-histogram` catalogue, 37 filled `hist.Hist` bit-exact JSON/ZIP parity, `deflated.zip`, `dtypes.zip`, `numpy.save` parity |
 | `tests/root.rs` (`root`) | `TH1`–`TH3`, `TProfile`–`TProfile3D`, `THn*`/`THnSparse*`, non-dyadic profile stability, Format 1.0 UHI-in-RNTuple round-trips |
-| `tests/malformed.rs` | Truncation & byte-mutation fuzzing of JSON, stored/deflated ZIP, `.npy` headers/shapes, zip bombs, and UHI-in-RNTuple files |
-| `src/*.rs` & `README.md` | Unit tests (`.npy` versions, `serde_json/arbitrary_precision` compatibility, ZIP EOCD/CRC32/CP437) and doctests |
+| `tests/malformed.rs` | Truncation & byte-mutation fuzzing of JSON, stored/deflated ZIP, `.npy` headers/shapes, zip bombs, and UHI-in-RNTuple files; hostile nesting, overflowing shapes, sparse indices, array lengths, edges and categories |
+| `src/*.rs` & `README.md` | Unit tests (`.npy` versions, `serde_json/arbitrary_precision` compatibility, ZIP EOCD/CP437) and doctests |
 
 With local Python (`uhi[schema] >= 1.2.1`, `boost-histogram`, `hist`, `uproot`) and/or CERN ROOT 6.38, `./tests/vectors/verify_all.sh` runs the Rust suite plus every live cross-tool oracle (`uhi_vectors.py`, `verify_interop.py`, `compare_with_uproot.py`, `compare_root_writers.py`, `compare_titles.py`). The same suite runs publicly on every push in [GitHub Actions](https://github.com/derekgrove/hep-hist/actions/workflows/ci.yml) inside an official CERN ROOT 6.38 container alongside Rust 1.87 MSRV checks. See [docs/verification.md](docs/verification.md) and [tests/vectors/README.md](tests/vectors/README.md) for details.
 

@@ -10,7 +10,9 @@ use hep_hist::root::{
     read_rntuple, read_rntuple_file, read_rntuple_from, read_rntuples, to_root, write_rntuple,
     write_rntuple_file, write_rntuples, write_rntuples_file, RntupleOptions, RootObject,
 };
-use hep_hist::{Axis, AxisKind, Error, Histogram, MetadataValue, Storage, StorageType, MAX_AXES};
+use hep_hist::{
+    Axis, AxisKind, Error, Histogram, MetadataValue, Storage, StorageType, MAX_AXES, MAX_CELLS,
+};
 use hep_root::rntuple::{
     EntryValue, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions,
 };
@@ -2455,4 +2457,347 @@ fn uhi_rntuple_skips_non_uhi_and_rejects_malformed() {
         ),
         Error::Invalid { .. }
     ));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. Hostile input
+
+fn sparse(class_name: &str, axes: Vec<RootAxis>, bins: &[(&[i32], f64)]) -> SparseHistogram {
+    SparseHistogram {
+        class_name: class_name.into(),
+        name: "s".into(),
+        title: "".into(),
+        axes,
+        entries: 0.0,
+        tsumw: 0.0,
+        tsumw2: 0.0,
+        tsumwx: vec![],
+        tsumwx2: vec![],
+        bins: bins
+            .iter()
+            .map(|(coords, content)| SparseBin {
+                coords: coords.to_vec(),
+                content: *content,
+                sumw2: None,
+            })
+            .collect(),
+    }
+}
+
+/// Bin counts whose cells are beyond any memory, alone or multiplied, are refused at once and with a reason.
+#[test]
+fn overflowing_products_of_bin_counts_are_refused() {
+    let started = std::time::Instant::now();
+    for bins in [
+        MAX_CELLS - 1,
+        MAX_CELLS,
+        usize::MAX / 2,
+        usize::MAX - 2,
+        usize::MAX - 1,
+        usize::MAX,
+    ] {
+        for axes in 1..=4 {
+            let axes = vec![root_axis("a", "", bins, 0.0, 1.0); axes];
+            let coords = vec![1; axes.len()];
+            let e = Histogram::try_from(&sparse("THnSparseD", axes, &[(&coords, 1.0)]));
+            assert!(matches!(e, Err(Error::Invalid { .. })), "{bins}: {e:?}");
+        }
+    }
+    // The product, beyond 2^64, comes back to a small number when it wraps: 2^16 * 2^16 * 2^16 * 2^16 = 0.
+    let axes = vec![root_axis("a", "", (1 << 16) - 2, 0.0, 1.0); 4];
+    let e = Histogram::try_from(&sparse("THnSparseD", axes, &[(&[1; 4], 1.0)])).unwrap_err();
+    assert!(
+        e.to_string().contains("make more than 268435456 cells"),
+        "{e}"
+    );
+    // Too many axes, before any of them is looked at.
+    let axes = vec![root_axis("a", "", usize::MAX, 0.0, 1.0); MAX_AXES + 1];
+    let e = Histogram::try_from(&sparse("THnSparseD", axes, &[])).unwrap_err();
+    assert_eq!(e.to_string(), "s: 65 axes (at most 64)");
+    assert!(started.elapsed().as_secs_f64() < 1.0);
+}
+
+/// Coordinates of sparse bins, at the bounds and beyond, name the bin and the axis.
+#[test]
+fn coordinates_of_sparse_bins() {
+    let axes = || {
+        vec![
+            root_axis("x", "", 2, 0.0, 2.0),
+            root_labelled_axis("c", "", vec![(2, "b"), (1, "a")]),
+        ]
+    };
+    for (bins, expected) in [
+        (
+            vec![(&[4, 1][..], 1.0)],
+            "sparse bin 0 has coordinate 4 on axis 0, outside 0..=3",
+        ),
+        (
+            vec![(&[1, 1], 1.0), (&[1, 4], 1.0)],
+            "sparse bin 1 has coordinate 4 on axis 1, outside 0..=3",
+        ),
+        (
+            vec![(&[-1, 1], 1.0)],
+            "sparse bin 0 has coordinate -1 on axis 0, outside 0..=3",
+        ),
+        (
+            vec![(&[1, i32::MIN], 1.0)],
+            "sparse bin 0 has coordinate -2147483648 on axis 1, outside 0..=3",
+        ),
+        (
+            vec![(&[i32::MAX, 0], 1.0)],
+            "sparse bin 0 has coordinate 2147483647 on axis 0, outside 0..=3",
+        ),
+        (
+            vec![(&[], 1.0)],
+            "sparse bin 0 has 0 coordinates for 2 axes",
+        ),
+        (
+            vec![(&[1, 1, 1], 1.0)],
+            "sparse bin 0 has 3 coordinates for 2 axes",
+        ),
+        (
+            vec![(&[1, 1], 1.0), (&[1, 2], 1.0), (&[1, 1], 0.0)],
+            "sparse bin 2 repeats coordinates of an earlier bin",
+        ),
+    ] {
+        let e = Histogram::try_from(&sparse("THnSparseD", axes(), &bins)).unwrap_err();
+        assert!(matches!(e, Error::Invalid { .. }), "{e:?}");
+        assert_eq!(e.to_string(), format!("s: {expected}"));
+    }
+    // The corners, in any order; what is in the underflow of the labelled axis is dropped, even twice.
+    let corners: [(&[i32], f64); 6] = [
+        (&[3, 3], 4.0),
+        (&[1, 0], 9.0),
+        (&[0, 3], 2.0),
+        (&[3, 1], 3.0),
+        (&[1, 0], 9.0),
+        (&[0, 1], 1.0),
+    ];
+    let h = Histogram::try_from(&sparse("THnSparseI", axes(), &corners)).unwrap();
+    let mut expected = vec![0; 12];
+    (expected[0], expected[2], expected[9], expected[11]) = (1, 2, 3, 4);
+    assert_eq!(h.storage, Storage::Int { values: expected });
+    // Contents that an integer class cannot have.
+    for x in [0.5, f64::NAN, f64::INFINITY, 9.3e18, -9.3e18] {
+        let bins: [(&[i32], f64); 2] = [(&[1, 1], 1.0), (&[2, 2], x)];
+        let e = Histogram::try_from(&sparse("THnSparseL", axes(), &bins)).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!("s: the THnSparseL content {x} is not a 64-bit integer")
+        );
+        let h = Histogram::try_from(&sparse("THnSparseD", axes(), &bins)).unwrap();
+        assert!(same(&h.values(true)[3..8], &[1.0, 0.0, 0.0, 0.0, x]));
+    }
+}
+
+/// Axes of ROOT objects with edges out of order, too few or too many, not finite, and labels that do not fit.
+#[test]
+fn faults_of_root_axes() {
+    let nan = f64::NAN;
+    let error = |axis: RootAxis| {
+        let cells = axis.bins + 2;
+        let h = make_h1d("TH1D", "h", "", axis, vec![0.0; cells], vec![]);
+        Histogram::try_from(&h).unwrap_err().to_string()
+    };
+    for (edges, expected) in [
+        (
+            vec![0.0, 2.0, 1.0],
+            "the edges must increase, but edge 1 is 2 and edge 2 is 1",
+        ),
+        (
+            vec![0.0, 1.0, 1.0],
+            "the edges must increase, but edge 1 is 1 and edge 2 is 1",
+        ),
+        (vec![0.0, nan, 1.0], "edge 1 is NaN, not finite"),
+        (vec![0.0, f64::INFINITY], "edge 1 is inf, not finite"),
+        (vec![0.0], "a variable axis needs at least two edges, not 1"),
+    ] {
+        assert_eq!(
+            error(root_var_axis("x", "", edges)),
+            format!("axes[0].edges: {expected}")
+        );
+    }
+    for (edges, bins) in [(3, 1), (3, 3), (2, 0), (1, 2)] {
+        let mut axis = root_var_axis("x", "", (0..edges).map(f64::from).collect());
+        axis.bins = bins;
+        assert_eq!(
+            error(axis),
+            format!("h: axis x has {edges} edges for {bins} bins")
+        );
+    }
+    let one_each = "a category axis needs one label per bin";
+    for (bins, labels, expected) in [
+        (
+            3,
+            vec![(1, "a"), (2, "b")],
+            format!("has 2 labels for 3 bins; {one_each}"),
+        ),
+        (
+            2,
+            vec![(0, "a"), (1, "b")],
+            format!("labels bin 0, outside 1..=2; {one_each}"),
+        ),
+        (
+            2,
+            vec![(1, "a"), (usize::MAX, "b")],
+            format!("labels bin {}, outside 1..=2; {one_each}", usize::MAX),
+        ),
+        (
+            2,
+            vec![(1, "a"), (1, "b")],
+            format!("gives more than one label to bin 1; {one_each}"),
+        ),
+        (
+            2,
+            vec![(1, "a"), (2, "a")],
+            "gives the label \"a\" to two bins".to_string(),
+        ),
+    ] {
+        let mut axis = root_labelled_axis("x", "", labels);
+        axis.bins = bins;
+        assert_eq!(error(axis), format!("unsupported: h: axis x {expected}"));
+    }
+    for (min, max) in [(0.0, nan), (f64::NEG_INFINITY, 0.0), (1.0, 1.0)] {
+        let e = error(root_axis("x", "", 2, min, max));
+        assert!(e.starts_with("axes[0]"), "{e}");
+    }
+}
+
+/// Arrays of a ROOT object of another length than its axes give, each named.
+#[test]
+fn root_arrays_of_other_lengths() {
+    let h = |contents: usize, sumw2: usize| {
+        make_h1d(
+            "TProfile",
+            "p",
+            "",
+            root_axis("x", "", 2, 0.0, 2.0),
+            vec![1.0; contents],
+            vec![1.0; sumw2],
+        )
+    };
+    let of = |found: usize, what: &str| {
+        format!("p: {found} {what} for axes of [2] bins (with underflow and overflow)")
+    };
+    for bad in [1, 2, 3, 5, 8] {
+        let e = Histogram::try_from(&h(bad, 0)).unwrap_err();
+        assert_eq!(e.to_string(), of(bad, "contents"));
+        let e = Histogram::try_from(&h(4, bad)).unwrap_err();
+        assert_eq!(e.to_string(), of(bad, "fSumw2 values"));
+        for (k, what) in [
+            "bin entries",
+            "bin contents",
+            "fSumw2 values",
+            "fBinSumw2 values",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let array = |j: usize| vec![1.0; if j == k { bad } else { 4 }];
+            let profile = Profile {
+                histogram: h(4, 4),
+                bins: ProfileBins {
+                    bin_entries: array(0),
+                    sum_wy: array(1),
+                    sum_wy2: array(2),
+                    bin_sumw2: array(3),
+                    error_mode: ProfileErrorMode::Mean,
+                },
+                y_min: 0.0,
+                y_max: 0.0,
+                tsumwy: 0.0,
+                tsumwy2: 0.0,
+            };
+            let e = Histogram::try_from(&profile).unwrap_err();
+            assert_eq!(e.to_string(), of(bad, what));
+        }
+    }
+}
+
+/// The text and the arrays of an RNTuple are checked as those of the other forms are: nesting, products of lengths
+/// that overflow, indices, edges, integers.
+#[test]
+fn hostile_rntuples() {
+    let error = |uhi: &str, arrays: &[(&str, FieldSpec, EntryValue)]| {
+        let mut schema = RNTupleSchema::new().field("uhi", FieldSpec::String);
+        let mut row = vec![EntryValue::from(uhi)];
+        for (name, spec, value) in arrays {
+            schema = schema.field(*name, spec.clone());
+            row.push(value.clone());
+        }
+        let options = RNTupleWriteOptions::default();
+        let mut w = RNTupleFileWriter::new(Cursor::new(Vec::new()), "f.root", "h", schema, options)
+            .unwrap();
+        w.fill(&row).unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+        let file = RootFile::open(MemorySource(bytes)).unwrap();
+        let e = read_rntuple(&file, "h").unwrap_err();
+        assert!(matches!(e, Error::Invalid { .. }), "{e:?}");
+        e.to_string()
+    };
+    let floats = |v: Vec<f64>| (FieldSpec::vector(FieldSpec::F64), EntryValue::from(v));
+    let integers = |v: Vec<i64>| (FieldSpec::vector(FieldSpec::I64), EntryValue::from(v));
+    let text = |axes: &str, storage: &str| {
+        format!(r#"{{"uhi_schema":1,"axes":[{axes}],"storage":{storage}}}"#)
+    };
+
+    for open in ["[", r#"{"a":"#] {
+        let e = error(&open.repeat(100_000), &[]);
+        assert!(e.contains("recursion limit exceeded"), "{e}");
+    }
+    let two = r#"{"type":"boolean"},{"type":"boolean"}"#;
+    let int = r#"{"type":"int","index":"index","values":"values"}"#;
+    for (index, expected) in [
+        (
+            vec![0, 1, 0, 2],
+            "filled cell 1 has index 2 on axis 1, which has 2 cells",
+        ),
+        (
+            vec![0, -1, 0, 1],
+            "filled cell 1 has index -1 on axis 0, which has 2 cells",
+        ),
+        (vec![0, 0, 1, 1], "filled cell 1 repeats an earlier one"),
+        (
+            vec![0, i64::MAX, 0, i64::MIN],
+            "filled cell 1 has index 9223372036854775807 on axis 0",
+        ),
+    ] {
+        let ((i, index), (v, values)) = (integers(index), integers(vec![5, 6]));
+        let e = error(
+            &text(two, int),
+            &[("index", i, index), ("values", v, values)],
+        );
+        assert!(e.contains(&format!("storage.index: {expected}")), "{e}");
+    }
+    for x in [0.5, f64::NAN, 9.3e18] {
+        let (v, values) = floats(vec![0.0, x]);
+        let storage = r#"{"type":"int","values":"values"}"#;
+        let e = error(
+            &text(r#"{"type":"boolean"}"#, storage),
+            &[("values", v, values)],
+        );
+        assert!(e.contains("storage.values: number 1 is"), "{e}");
+    }
+    let variable =
+        r#"{"type":"variable","edges":"edges","underflow":true,"overflow":true,"circular":false}"#;
+    for (edges, expected) in [
+        (vec![0.0, 2.0, 1.0], "the edges must increase"),
+        (vec![0.0, f64::NAN], "edge 1 is NaN"),
+        (vec![], "a variable axis needs at least two edges, not 0"),
+    ] {
+        let (e, edges) = floats(edges);
+        let e = error(&text(variable, r#"{"type":"int"}"#), &[("edges", e, edges)]);
+        assert!(e.contains(&format!("axes[0].edges: {expected}")), "{e}");
+    }
+    let huge = r#"{"type":"regular","lower":0,"upper":1,"bins":268435456,"underflow":false,"overflow":false,"circular":false}"#;
+    let e = error(&text(&[huge; 3].join(","), r#"{"type":"int"}"#), &[]);
+    assert!(e.contains("make more than 268435456 cells"), "{e}");
+    let none = r#"{"type":"category_int","categories":[],"flow":false}"#;
+    let (v, values) = floats(vec![1.0]);
+    let storage = r#"{"type":"double","values":"values"}"#;
+    let e = error(
+        &text(&[huge, huge, huge, none].join(","), storage),
+        &[("values", v, values)],
+    );
+    assert!(e.contains("storage.values: an array of shape [1]"), "{e}");
 }

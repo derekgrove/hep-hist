@@ -1195,3 +1195,105 @@ fn sparse_writing_all_storages_and_dimensions() {
         assert_same_histogram(&back[k], h);
     }
 }
+
+/// Python's words `NaN` and `Infinity` need a pass over the text before it is parsed, which a text without them does
+/// not get: one that has them only inside strings, or in one more metadata value, reads the same.
+#[test]
+fn texts_with_and_without_non_finite_words_read_the_same() {
+    let text = |more: &str| {
+        format!(
+            r#"{{"uhi_schema":1,"metadata":{{"title":"a \"b\" \\ \u00e9\ud83d\ude00 \n","n":-0.0,"i":9007199254740993{more}}},
+            "axes":[{{"type":"category_str","categories":["x","\u0078y",""],"flow":true}}],
+            "storage":{{"type":"double","values":[0.1,1e-320,1.7976931348623157e308,123456789012345678901234567890]}}}}"#
+        )
+    };
+    let plain = json::from_str(&text("")).unwrap();
+    for (more, key, value) in [
+        (r#","z":"NaN""#, "z", "NaN".into()),
+        (r#","z":"-Infinity\\""#, "z", "-Infinity\\".into()),
+        (r#","NaN":"\"NaN""#, "NaN", "\"NaN".into()),
+        (r#","z":Infinity"#, "z", MetadataValue::from(f64::INFINITY)),
+        (r#","z":-Infinity"#, "z", f64::NEG_INFINITY.into()),
+    ] {
+        let mut h = json::from_str(&text(more)).unwrap();
+        assert_eq!(h.metadata.remove(key), Some(value), "{more}");
+        assert_same_histogram(&h, &plain);
+        assert_eq!(h.metadata, plain.metadata);
+    }
+    // What is wrong is wrong in both, and close to a word is not one.
+    for bad in [
+        "nan",
+        "NaNs",
+        "+Infinity",
+        "- Infinity",
+        "Infinit",
+        "-NaN",
+        "1NaN",
+        "NaN1",
+        "NaN NaN",
+    ] {
+        let e = json::from_str(&text(&format!(r#","z":{bad}"#))).unwrap_err();
+        assert!(matches!(e, Error::Json(_)), "{bad}: {e:?}");
+    }
+    for more in ["", r#","z":NaN"#] {
+        let whole = text(more);
+        for cut in [1, 10, whole.len() / 2, whole.len() - 1] {
+            let e = json::from_str(&whole[..cut]).unwrap_err();
+            assert!(matches!(e, Error::Json(_)), "{e:?}");
+        }
+        let e = json::from_str(&format!("{whole} x")).unwrap_err();
+        assert!(e.to_string().contains("trailing characters"), "{e}");
+    }
+}
+
+/// Indented text differs from the compact one only in white space between its parts: strings that look like JSON,
+/// with quotes, backslashes and line ends, are not touched.
+#[test]
+fn indented_text_keeps_strings_that_look_like_json() {
+    let hostile = [
+        r#"{"a": [1, 2], "b": {}}"#,
+        "[]{},:\"",
+        "\\",
+        "\\\"",
+        "ends in a backslash\\",
+        "line\nend\ttab\u{0}\u{1f}\u{7f}",
+        "\u{e9}\u{2028}\u{1f600}",
+        "",
+    ];
+    let mut h = Histogram::new(
+        vec![Axis::new(AxisKind::CategoryStr {
+            categories: hostile.iter().map(|s| s.to_string()).collect(),
+            flow: false,
+        })],
+        Storage::Int {
+            values: vec![1; hostile.len()],
+        },
+    )
+    .unwrap();
+    for text in hostile.iter().filter(|s| !s.is_empty()) {
+        h = h.with_metadata(text, *text);
+        h.axes[0] = h.axes[0].clone().with_metadata(text, *text);
+    }
+    let compact = json::to_string(&h).unwrap();
+    let options = json::WriteOptions::new().with_pretty(true);
+    let pretty = json::to_string_with(&h, &options).unwrap();
+    assert_ne!(pretty, compact);
+    assert_eq!(json::from_str(&compact).unwrap(), h);
+    assert_eq!(json::from_str(&pretty).unwrap(), h);
+    assert_eq!(without_space(&pretty), without_space(&compact));
+}
+
+/// JSON text without the white space outside its strings.
+fn without_space(text: &str) -> String {
+    let (mut in_string, mut escaped) = (false, false);
+    let keep = |c: &char| {
+        if in_string {
+            in_string = escaped || *c != '"';
+            escaped = !escaped && *c == '\\';
+            return true;
+        }
+        in_string = *c == '"';
+        !c.is_ascii_whitespace()
+    };
+    text.chars().filter(keep).collect()
+}

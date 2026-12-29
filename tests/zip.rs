@@ -4,7 +4,7 @@
 use std::io::{Cursor, Read, Write};
 
 use hep_hist::zip::{Compression, WriteOptions, ZipReader};
-use hep_hist::{zip, Axis, Error, Histogram, Storage, StorageType};
+use hep_hist::{zip, Axis, AxisKind, Error, Histogram, Storage, StorageType, MAX_CELLS};
 
 fn weighted() -> Histogram {
     Histogram::new(
@@ -850,4 +850,236 @@ fn selective_reading_with_zip_reader_and_corrupt_siblings() {
     let e = r.read_all().unwrap_err();
     assert!(matches!(e, Error::Invalid { .. }), "{e:?}");
     assert!(e.to_string().contains("earlier key too"), "{e}");
+}
+
+/// The archive with the ASCII name `from` of an entry replaced by these bytes (as many), in both of its headers.
+fn rename_to_bytes(mut bytes: Vec<u8>, from: &str, to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let (local, central) = header_offsets(&bytes, from);
+    bytes[local + 30..][..to.len()].copy_from_slice(to);
+    bytes[central + 46..][..to.len()].copy_from_slice(to);
+    bytes
+}
+
+fn assert_repeated(bytes: &[u8], name: &str) {
+    let expected = format!("{name}: the zip entry {name:?} appears more than once");
+    for e in [
+        zip::read(Cursor::new(bytes)).unwrap_err(),
+        zip::names(Cursor::new(bytes)).unwrap_err(),
+        zip::read_one(Cursor::new(bytes), "h").unwrap_err(),
+    ] {
+        assert!(matches!(e, Error::Invalid { .. }), "{e:?}");
+        assert_eq!(e.to_string(), expected);
+    }
+}
+
+/// Two `.json` entries of one name are refused however each name is encoded, and wherever the archive keeps the
+/// count of its entries: a comment after the end record, one that itself looks like an end record, bytes before the
+/// first entry, ZIP64.
+#[test]
+fn repeated_json_names_are_found_in_any_archive() {
+    let (one, two) = (SCALAR_JSON_1.as_bytes(), SCALAR_JSON_2.as_bytes());
+    // "\u{e9}.json": UTF-8 in one entry, CP437 (0x82) in the other.
+    let encodings = |ascii: &str| {
+        let bytes = archive(&[("\u{e9}.json", one), (ascii, two)]);
+        rename_to_bytes(bytes, ascii, &[&[0x82], &ascii.as_bytes()[1..]].concat())
+    };
+    assert_repeated(&encodings("e.json"), "\u{e9}.json");
+    let distinct = encodings("ex.json");
+    assert_eq!(
+        zip::names(Cursor::new(&distinct)).unwrap(),
+        ["\u{e9}", "\u{e9}x"]
+    );
+    assert_eq!(
+        zip::read(Cursor::new(&distinct)).unwrap()["\u{e9}x"].storage,
+        Storage::Int { values: vec![9] }
+    );
+
+    let plain = archive(&[("h.json", one), ("x.json", two)]);
+    let repeated = rename_to_bytes(plain.clone(), "x.json", b"h.json");
+    assert_repeated(&repeated, "h.json");
+    let commented = |bytes: &[u8], comment: &[u8]| {
+        let length = (comment.len() as u16).to_le_bytes();
+        [&bytes[..bytes.len() - 2], &length, comment].concat()
+    };
+    let comment = b"made by hand";
+    assert_eq!(
+        zip::names(Cursor::new(commented(&plain, comment))).unwrap(),
+        ["h", "x"]
+    );
+    assert_repeated(&commented(&repeated, comment), "h.json");
+    // A comment that is an end record is the one the archive goes by: here, of its first entry only.
+    let mut end = plain[plain.len() - 22..].to_vec();
+    end[8..12].copy_from_slice(&[1, 0, 1, 0]);
+    let first = zip::read(Cursor::new(commented(&plain, &end))).unwrap();
+    assert_eq!(first.keys().collect::<Vec<_>>(), ["h"]);
+    // After other bytes, as in a self-extracting archive.
+    let after = |bytes: &[u8]| [b"#!/bin/sh\nexit\n", bytes].concat();
+    assert_eq!(zip::names(Cursor::new(after(&plain))).unwrap(), ["h", "x"]);
+    assert!(zip::names(Cursor::new(after(&repeated))).is_err());
+}
+
+/// More entries than the end record can count (ZIP64), of which two may have one name.
+#[test]
+fn archives_of_more_than_65535_entries() {
+    let mut z = ::zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = ::zip::write::SimpleFileOptions::default()
+        .compression_method(::zip::CompressionMethod::Stored);
+    z.start_file("h.json", options).unwrap();
+    z.write_all(SCALAR_JSON_1.as_bytes()).unwrap();
+    for i in 0..65_536 {
+        z.start_file(format!("{i}"), options).unwrap();
+    }
+    z.start_file("x.json", options).unwrap();
+    z.write_all(SCALAR_JSON_2.as_bytes()).unwrap();
+    let bytes = z.finish().unwrap().into_inner();
+    let read = zip::read(Cursor::new(&bytes)).unwrap();
+    assert_eq!(read.keys().collect::<Vec<_>>(), ["h", "x"]);
+    assert_eq!(read["x"].storage, Storage::Int { values: vec![9] });
+    assert_repeated(&rename_to_bytes(bytes, "x.json", b"h.json"), "h.json");
+}
+
+/// The defenses against zip bombs hold for the `.npy` entries as for the JSON ones, for edges as for storages, and
+/// however many keys and histograms name one entry.
+#[test]
+fn zip_bombs_in_npy_entries() {
+    let header = "{'descr': '<f8', 'fortran_order': False, 'shape': (262144,), }";
+    let zeros = npy(header, &vec![0; 2 << 20]);
+    let deflated =
+        |entries: &[(&str, &[u8])]| archive_with(entries, ::zip::CompressionMethod::Deflated);
+    let edges_json = r#"{"uhi_schema":1,"axes":[{"type":"variable","edges":"b.npy","underflow":true,"overflow":true,"circular":false}],"storage":{"type":"int"}}"#;
+    let values_json = JSON.replace("h_storage_values.npy", "b.npy");
+    for (json, at) in [
+        (edges_json, "h.json:axes[0].edges"),
+        (values_json.as_str(), "h.json:storage.values"),
+    ] {
+        let bomb = deflated(&[("h.json", json.as_bytes()), ("b.npy", &zeros)]);
+        assert!(bomb.len() < 16 << 10);
+        let error = |bytes: &[u8], limit: u64| {
+            let e = ZipReader::new(Cursor::new(bytes))
+                .unwrap()
+                .with_max_decompressed_bytes(limit)
+                .read_all()
+                .unwrap_err();
+            assert!(matches!(e, Error::Invalid { .. }), "{e:?}");
+            e.to_string()
+        };
+        let entry = format!("{at}: the zip entry \"b.npy\"");
+        // Honest, beyond the limit: by its header, so that nothing is decompressed.
+        let left = (1 << 20) - json.len();
+        assert_eq!(
+            error(&bomb, 1 << 20),
+            format!(
+                "{entry} claims {} bytes, exceeding the remaining decompressed-byte limit of {left} (max 1048576)",
+                zeros.len()
+            )
+        );
+        // A header that says less, or more, than there is.
+        for (claim, expected) in [
+            (100, "yields more than its declared 100 bytes".to_string()),
+            (0, "yields more than its declared 0 bytes".to_string()),
+            (
+                3 << 20,
+                format!("holds {} of its 3145728 bytes", zeros.len()),
+            ),
+        ] {
+            let mut lie = bomb.clone();
+            patch_uncompressed_size(&mut lie, "b.npy", claim);
+            assert_eq!(error(&lie, 1 << 30), format!("{entry} {expected}"));
+        }
+        // Read in full, but of another shape than the histogram: the numbers are of no use, and say so.
+        assert!(error(&bomb, 1 << 30).starts_with(at));
+    }
+
+    // One small archive that names its large entry from many histograms: read once.
+    let names: Vec<String> = (0..200).map(|i| format!("h{i}.json")).collect();
+    let good = npy(
+        "{'descr': '<f8', 'fortran_order': False, 'shape': (1,), }",
+        &1.5f64.to_le_bytes(),
+    );
+    let mut entries: Vec<(&str, &[u8])> = vec![("b.npy", &good)];
+    entries.extend(names.iter().map(|n| (n.as_str(), values_json.as_bytes())));
+    let shared = deflated(&entries);
+    assert_eq!(
+        zip::read(Cursor::new(&shared)).unwrap_err().to_string(),
+        "h1.json:storage.values: the zip entry \"b.npy\" is the array of an earlier key too"
+    );
+    // One at a time each may read it, and all of it counts.
+    let limit = 2 * (good.len() + values_json.len()) as u64;
+    let mut reader = ZipReader::new(Cursor::new(&shared))
+        .unwrap()
+        .with_max_decompressed_bytes(limit);
+    assert_eq!(reader.read("h0").unwrap().values(true), [1.5]);
+    assert_eq!(reader.read("h1").unwrap().values(true), [1.5]);
+    let e = reader.read("h2").unwrap_err().to_string();
+    assert!(
+        e.ends_with(&format!("decompressed-byte limit of 0 (max {limit})")),
+        "{e}"
+    );
+
+    // Histograms of a few bytes that each declare 2^27 cells, one of them filled: 2^28 numbers for the whole
+    // archive. The first two arrays of the last histogram would be the third and fourth GiB.
+    let sparse = format!(
+        r#"{{"uhi_schema":1,"axes":[{{"type":"regular","lower":0,"upper":1,"bins":{},"underflow":false,"overflow":false,"circular":false}}],"storage":{{"type":"weighted","index":[[7]],"values":[1],"variances":[2]}}}}"#,
+        MAX_CELLS / 2 + 1
+    );
+    let bytes = archive(&[("h.json", sparse.as_bytes())]);
+    let e = zip::read(Cursor::new(bytes)).unwrap_err().to_string();
+    assert!(e.starts_with("h.json:storage"), "{e}");
+}
+
+/// Shapes without cells are read back as they were written, dense and sparse, whatever the other lengths multiply
+/// to; one cell more or less is refused.
+#[test]
+fn npy_shapes_without_cells() {
+    let nothing = Axis::new(AxisKind::CategoryInt {
+        categories: vec![],
+        flow: false,
+    });
+    let huge = Axis::new(AxisKind::Regular {
+        bins: MAX_CELLS,
+        lower: 0.0,
+        upper: 1.0,
+        underflow: false,
+        overflow: false,
+        circular: false,
+    });
+    for axes in [
+        vec![nothing.clone()],
+        vec![huge.clone(), huge.clone(), huge.clone(), nothing.clone()],
+        vec![nothing.clone(), huge.clone(), huge.clone(), huge],
+    ] {
+        for storage in [
+            StorageType::Int,
+            StorageType::Double,
+            StorageType::Weighted,
+            StorageType::Mean,
+            StorageType::WeightedMean,
+        ] {
+            let h = Histogram::zeros(axes.clone(), storage).unwrap();
+            assert_eq!(h.values(true), [0.0; 0]);
+            for sparse in [false, true] {
+                let options = WriteOptions::new().with_sparse(sparse);
+                let bytes = zip::write_with(Cursor::new(Vec::new()), [("h", &h)], &options)
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(zip::read(Cursor::new(&bytes)).unwrap()["h"], h);
+            }
+        }
+    }
+    let json = r#"{"uhi_schema":1,"axes":[{"type":"category_int","categories":[],"flow":false}],"storage":{"type":"double","values":"v.npy"}}"#;
+    let error = |shape: &str, data: &[u8]| {
+        let header = format!("{{'descr': '<f8', 'fortran_order': False, 'shape': {shape}, }}");
+        read_error(&[("h.json", json.as_bytes()), ("v.npy", &npy(&header, data))])
+    };
+    assert_eq!(
+        error("(0,)", &[0; 8]),
+        "h.json:storage.values (v.npy): 8 bytes of data for shape [0] of <f8 (0 numbers of 8 bytes)"
+    );
+    for shape in ["()", "(1,)"] {
+        assert!(error(shape, &[]).contains("0 bytes of data for shape"));
+    }
+    assert!(error("(4294967296, 4294967296, 0)", &[]).starts_with(
+        "h.json:storage.values: an array of shape [4294967296, 4294967296, 0] for axes of lengths [0]"
+    ));
 }
