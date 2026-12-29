@@ -1,7 +1,7 @@
-//! Malformed input is an error, never a panic: the fixtures truncated and with bytes changed, and archives whose
-//! `.npy` entries are corrupted behind valid zip checksums, of which only that nothing panics is checked; and input
-//! built to be hostile (nesting, lengths whose product overflows, headers that lie, indices out of bounds, arrays of
-//! different lengths, edges out of order), with the error each gives.
+//! Malformed and hostile input tests: truncation and byte-mutation fuzzing of fixtures (including corrupted `.npy`
+//! entries behind valid zip checksums) verifying panic-free errors, plus targeted hostile inputs (deep nesting,
+//! overflowing shape products, lying `.npy` headers, invalid sparse indices, mismatched array lengths, invalid edges
+//! and categories) asserting exact error diagnostics.
 
 use std::io::{Cursor, Read, Write};
 
@@ -388,7 +388,7 @@ fn uhi_rntuple_truncated_mutated_and_corrupt_uhi_json_never_panic() {
     }
 }
 
-/// The error of a JSON text holding these axes and this storage.
+/// Parses a JSON histogram with `axes` and `storage` and returns the formatted `Error::Invalid` message.
 fn json_error(axes: &str, storage: &str) -> String {
     let text = format!(r#"{{"uhi_schema":1,"axes":[{axes}],"storage":{storage}}}"#);
     let e = json::from_str(&text).expect_err(&text);
@@ -396,7 +396,7 @@ fn json_error(axes: &str, storage: &str) -> String {
     e.to_string()
 }
 
-/// A stored archive of these entries.
+/// Builds an uncompressed (stored) zip archive from `(name, bytes)` pairs.
 fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut z = ::zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = ::zip::write::SimpleFileOptions::default()
@@ -408,7 +408,7 @@ fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
     z.finish().unwrap().into_inner()
 }
 
-/// The error of a zip file whose histogram has this `.npy` entry as the values of a boolean axis.
+/// Reads a zip archive whose boolean-axis histogram references `npy` as its values and returns the error message.
 fn npy_error(npy: &[u8]) -> String {
     let json = br#"{"uhi_schema":1,"axes":[{"type":"boolean"}],"storage":{"type":"double","values":"v.npy"}}"#;
     let bytes = archive(&[("v.npy", npy), ("h.json", json)]);
@@ -433,8 +433,8 @@ fn category(bins: usize) -> String {
 
 const NO_BINS: &str = r#"{"type":"category_int","categories":[],"flow":false}"#;
 
-/// Nesting far beyond what a stack holds is refused by depth, wherever it is: in either way the text is read (with
-/// `NaN` in it and without), closed or not.
+/// Deeply nested JSON (up to 200,000 levels, open or closed, with or without `NaN`) is rejected by `serde_json`'s
+/// recursion limit without overflowing the stack.
 #[test]
 fn hostile_nesting_depth() {
     for depth in [130, 1_000, 200_000] {
@@ -460,7 +460,7 @@ fn hostile_nesting_depth() {
             }
         }
     }
-    // Within that depth, but deeper than a histogram has axes.
+    // Below serde_json's recursion limit, but exceeding MAX_AXES.
     let depth = MAX_AXES + 10;
     let values = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
     let storage = format!(r#"{{"type":"double","values":{values}}}"#);
@@ -484,8 +484,8 @@ fn hostile_nesting_depth() {
     assert_eq!(json::from_str(&json::to_string(&h).unwrap()).unwrap(), h);
 }
 
-/// Lengths that are each allowed, whose product is beyond `usize` before (or after) an axis without bins makes it 0.
-/// The reader once multiplied them unchecked: a panic with overflow checks, on a file of 600 bytes.
+/// Individually valid axis lengths whose product overflows `usize` before (or after) a zero-extent axis must neither
+/// panic nor fail; without a zero-extent axis, they must be rejected cleanly.
 #[test]
 fn products_of_axis_lengths_that_overflow() {
     let big = category(MAX_CELLS);
@@ -511,7 +511,7 @@ fn products_of_axis_lengths_that_overflow() {
             .unwrap();
             assert_eq!((h.shape(true), h.cells(true)), (shape.clone(), 0));
             assert_eq!(h.values(true), [0.0; 0]);
-            // Written sparse (dense JSON would nest 2^28 empty lists), and as `.npy` both ways.
+            // Round-trip via sparse JSON (dense JSON would emit 2^28 nested empty lists) and via both zip modes.
             assert_eq!(
                 json::from_str(&json::to_string_sparse(&h).unwrap()).unwrap(),
                 h
@@ -524,7 +524,7 @@ fn products_of_axis_lengths_that_overflow() {
             }
             assert_eq!(Histogram::merge([&h, &h]).unwrap(), h);
         }
-        // One filled cell cannot be anywhere.
+        // Any non-empty sparse index must fail on the zero-extent axis.
         let e = read(r#"{"type":"int","index":[[0],[0],[0],[0]],"values":[1]}"#).unwrap_err();
         assert_eq!(
             e.to_string(),
@@ -533,7 +533,7 @@ fn products_of_axis_lengths_that_overflow() {
         assert!(read(r#"{"type":"double","values":[1]}"#).is_err());
         assert!(read(r#"{"type":"int"}"#).unwrap().storage.is_empty());
     }
-    // Without an axis of length 0 there are too many cells, whatever the storage.
+    // Without a zero-extent axis, the overflowing product is rejected regardless of storage encoding.
     for storage in [
         r#"{"type":"int"}"#,
         r#"{"type":"int","values":[]}"#,
@@ -542,7 +542,7 @@ fn products_of_axis_lengths_that_overflow() {
         let e = json_error(&three.join(","), storage);
         assert!(e.contains("make more than 268435456 cells"), "{e}");
     }
-    // Bins that no `usize` or no axis holds.
+    // Bin counts exceeding MAX_CELLS, overflowing usize, or non-integral.
     for (bins, expected) in [
         ("268435457", "is more than 268435456"),
         ("9223372036854775807", "is more than 268435456"),
@@ -556,7 +556,7 @@ fn products_of_axis_lengths_that_overflow() {
         let e = json_error(&axis, r#"{"type":"int"}"#);
         assert!(e.contains(expected), "{bins}: {e}");
     }
-    // The same through the public fields, where nothing was checked before.
+    // Overflowing axis counts constructed directly via public struct fields.
     for bins in [usize::MAX, usize::MAX - 1, usize::MAX / 2, MAX_CELLS] {
         let axis = Axis::regular(bins, 0.0, 1.0);
         let h = Histogram {
@@ -574,12 +574,13 @@ fn products_of_axis_lengths_that_overflow() {
     }
 }
 
-/// Headers of `.npy` entries that lie about their length, their data, or their syntax.
+/// Verifies rejection of hostile `.npy` headers (oversized, truncated, malformed syntax, overflowing shapes, and
+/// unsupported dtypes).
 #[test]
 fn hostile_npy_headers() {
     let two = [1.0f64.to_le_bytes(), 2.0f64.to_le_bytes()].concat();
     let good = "{'descr': '<f8', 'fortran_order': False, 'shape': (2,), }";
-    // The longest header read, and one byte more.
+    // Boundary test: maximum allowed header size (65,536 bytes) succeeds, 65,537 bytes fails.
     let json = br#"{"uhi_schema":1,"axes":[{"type":"boolean"}],"storage":{"type":"double","values":"v.npy"}}"#;
     let padded = |length: usize| format!("{good}{}", " ".repeat(length - good.len()));
     let longest = padded(65_536);
@@ -677,7 +678,8 @@ fn hostile_npy_headers() {
     }
 }
 
-/// Cells listed by a sparse storage that are not cells of the histogram, or are listed twice.
+/// Verifies rejection of out-of-bounds, negative, non-integral, duplicated, and wrong-shape sparse indices across
+/// all five storage types.
 #[test]
 fn sparse_indices_out_of_bounds_and_repeated() {
     // Cells: 4 (with flow bins) x 2.
@@ -743,7 +745,7 @@ fn sparse_indices_out_of_bounds_and_repeated() {
             json_error("", &storage("[[0],[0]]", "[1]")),
             "storage.index: a histogram without axes is always dense (no index)"
         );
-        // In bounds, in any order: the cells listed, and no others.
+        // Valid unsorted indices populate only the specified cells.
         let text = format!(
             r#"{{"uhi_schema":1,"axes":[{axes}],"storage":{}}}"#,
             storage("[[3,0],[1,0]]", "[5,6]")
@@ -753,7 +755,8 @@ fn sparse_indices_out_of_bounds_and_repeated() {
     }
 }
 
-/// A storage whose arrays have different lengths, from each kind of file and through the public fields.
+/// Verifies rejection of mismatched storage array lengths across all five storage types, in JSON, zip writing,
+/// validation, and merging.
 #[test]
 fn storage_arrays_of_different_lengths() {
     for t in [
@@ -825,8 +828,8 @@ fn storage_arrays_of_different_lengths() {
     }
 }
 
-/// Edges that do not increase or are not numbers, and categories given twice, from JSON, from a `.npy` entry and
-/// through the public fields.
+/// Verifies rejection of non-increasing/non-finite variable-axis edges and duplicate categories across JSON, `.npy`
+/// zip entries, and public constructors.
 #[test]
 fn edges_out_of_order_and_categories_given_twice() {
     let nan = f64::NAN;
@@ -934,8 +937,7 @@ fn edges_out_of_order_and_categories_given_twice() {
     assert!(Histogram::zeros(vec![twice], StorageType::Int).is_err());
 }
 
-/// A fault is told with where it is, in the same words in each form: the key in a file of one histogram, after the
-/// histogram's name in a file of several, after the entry's in a zip file.
+/// Verifies consistent error location formatting across single JSON, named JSON, and zip archive readers.
 #[test]
 fn messages_say_where_in_each_form() {
     for (rest, at, reason) in [
@@ -980,7 +982,7 @@ fn messages_say_where_in_each_form() {
             ]
         );
     }
-    // Of the histogram as a whole.
+    // Top-level histogram error (not a JSON object).
     let reason = "an object expected, not a list";
     assert_eq!(
         three_errors("[3]"),
@@ -1000,7 +1002,8 @@ fn messages_say_where_in_each_form() {
     }
 }
 
-/// The errors of this JSON text as a file, as the histogram "a" of a file of several, and as an entry of a zip file.
+/// Returns the error strings produced when parsing `histogram` as standalone JSON, as entry `"a"` in a named JSON
+/// map, and as `"a.json"` in a zip archive.
 fn three_errors(histogram: &str) -> [String; 3] {
     let several = format!(r#"{{"a":{histogram}}}"#);
     let zipped = archive(&[("a.json", histogram.as_bytes())]);

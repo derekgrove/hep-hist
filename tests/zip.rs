@@ -364,10 +364,21 @@ fn crc32_mismatch_is_rejected_on_stored_and_deflated_entries() {
     let e = zip::read(Cursor::new(&bad_deflated_npy)).unwrap_err();
     assert!(matches!(e, Error::Invalid { .. }), "{e:?}");
 
-    let mut bad_deflated_json = deflated;
+    let mut bad_deflated_json = deflated.clone();
     flip_payload_byte(&mut bad_deflated_json, "h.json", 5, 0x01);
     let e = zip::read(Cursor::new(&bad_deflated_json)).unwrap_err();
     assert!(matches!(e, Error::Invalid { .. }), "{e:?}");
+
+    // 4. Corrupt only the CRC32 header field on valid deflated entries so inflation succeeds and CRC32 rejects it.
+    for entry in ["h_storage_values.npy", "h.json"] {
+        let mut bad_crc = deflated.clone();
+        let (lh, cd) = header_offsets(&bad_crc, entry);
+        bad_crc[lh + 14] ^= 0x01;
+        bad_crc[cd + 16] ^= 0x01;
+        let e = zip::read(Cursor::new(&bad_crc)).unwrap_err();
+        assert!(matches!(e, Error::Invalid { .. }), "{entry}: {e:?}");
+        assert!(e.to_string().contains("Invalid checksum"), "{entry}: {e}");
+    }
 }
 
 #[test]
@@ -852,7 +863,7 @@ fn selective_reading_with_zip_reader_and_corrupt_siblings() {
     assert!(e.to_string().contains("earlier key too"), "{e}");
 }
 
-/// The archive with the ASCII name `from` of an entry replaced by these bytes (as many), in both of its headers.
+/// Replaces the ASCII entry name `from` with equal-length raw bytes `to` in both local and central headers.
 fn rename_to_bytes(mut bytes: Vec<u8>, from: &str, to: &[u8]) -> Vec<u8> {
     assert_eq!(from.len(), to.len());
     let (local, central) = header_offsets(&bytes, from);
@@ -873,9 +884,8 @@ fn assert_repeated(bytes: &[u8], name: &str) {
     }
 }
 
-/// Two `.json` entries of one name are refused however each name is encoded, and wherever the archive keeps the
-/// count of its entries: a comment after the end record, one that itself looks like an end record, bytes before the
-/// first entry, ZIP64.
+/// Verifies duplicate `.json` detection across filename encodings (UTF-8 vs CP437), trailing archive comments
+/// (including fake EOCD comments), prepended bytes (SFX archives), and ZIP64.
 #[test]
 fn repeated_json_names_are_found_in_any_archive() {
     let (one, two) = (SCALAR_JSON_1.as_bytes(), SCALAR_JSON_2.as_bytes());
@@ -908,18 +918,18 @@ fn repeated_json_names_are_found_in_any_archive() {
         ["h", "x"]
     );
     assert_repeated(&commented(&repeated, comment), "h.json");
-    // A comment that is an end record is the one the archive goes by: here, of its first entry only.
+    // A trailing comment shaped like a valid EOCD record supersedes the earlier EOCD (here indexing only entry 0).
     let mut end = plain[plain.len() - 22..].to_vec();
     end[8..12].copy_from_slice(&[1, 0, 1, 0]);
     let first = zip::read(Cursor::new(commented(&plain, &end))).unwrap();
     assert_eq!(first.keys().collect::<Vec<_>>(), ["h"]);
-    // After other bytes, as in a self-extracting archive.
+    // Prepended prefix bytes (as in a self-extracting archive).
     let after = |bytes: &[u8]| [b"#!/bin/sh\nexit\n", bytes].concat();
     assert_eq!(zip::names(Cursor::new(after(&plain))).unwrap(), ["h", "x"]);
     assert!(zip::names(Cursor::new(after(&repeated))).is_err());
 }
 
-/// More entries than the end record can count (ZIP64), of which two may have one name.
+/// Verifies ZIP64 archives with >65,535 entries, both valid and with duplicate `.json` names.
 #[test]
 fn archives_of_more_than_65535_entries() {
     let mut z = ::zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -939,8 +949,8 @@ fn archives_of_more_than_65535_entries() {
     assert_repeated(&rename_to_bytes(bytes, "x.json", b"h.json"), "h.json");
 }
 
-/// The defenses against zip bombs hold for the `.npy` entries as for the JSON ones, for edges as for storages, and
-/// however many keys and histograms name one entry.
+/// Verifies zip-bomb defenses on `.npy` entries (for both variable-axis edges and storage arrays), including shared
+/// entry references and sparse expansion budgets.
 #[test]
 fn zip_bombs_in_npy_entries() {
     let header = "{'descr': '<f8', 'fortran_order': False, 'shape': (262144,), }";
@@ -965,7 +975,7 @@ fn zip_bombs_in_npy_entries() {
             e.to_string()
         };
         let entry = format!("{at}: the zip entry \"b.npy\"");
-        // Honest, beyond the limit: by its header, so that nothing is decompressed.
+        // Declared size exceeds the limit: rejected from the header before decompressing.
         let left = (1 << 20) - json.len();
         assert_eq!(
             error(&bomb, 1 << 20),
@@ -974,7 +984,7 @@ fn zip_bombs_in_npy_entries() {
                 zeros.len()
             )
         );
-        // A header that says less, or more, than there is.
+        // Header claims fewer or more bytes than the deflated stream actually yields.
         for (claim, expected) in [
             (100, "yields more than its declared 100 bytes".to_string()),
             (0, "yields more than its declared 0 bytes".to_string()),
@@ -987,11 +997,11 @@ fn zip_bombs_in_npy_entries() {
             patch_uncompressed_size(&mut lie, "b.npy", claim);
             assert_eq!(error(&lie, 1 << 30), format!("{entry} {expected}"));
         }
-        // Read in full, but of another shape than the histogram: the numbers are of no use, and say so.
+        // Within the byte limit, the entry decodes cleanly and fails on shape mismatch.
         assert!(error(&bomb, 1 << 30).starts_with(at));
     }
 
-    // One small archive that names its large entry from many histograms: read once.
+    // Multiple histograms referencing the same `.npy` entry: rejected on the second reference in `read_all`.
     let names: Vec<String> = (0..200).map(|i| format!("h{i}.json")).collect();
     let good = npy(
         "{'descr': '<f8', 'fortran_order': False, 'shape': (1,), }",
@@ -1004,7 +1014,7 @@ fn zip_bombs_in_npy_entries() {
         zip::read(Cursor::new(&shared)).unwrap_err().to_string(),
         "h1.json:storage.values: the zip entry \"b.npy\" is the array of an earlier key too"
     );
-    // One at a time each may read it, and all of it counts.
+    // Selective `ZipReader::read` allows reading histograms individually while still charging the cumulative byte budget.
     let limit = 2 * (good.len() + values_json.len()) as u64;
     let mut reader = ZipReader::new(Cursor::new(&shared))
         .unwrap()
@@ -1017,8 +1027,7 @@ fn zip_bombs_in_npy_entries() {
         "{e}"
     );
 
-    // Histograms of a few bytes that each declare 2^27 cells, one of them filled: 2^28 numbers for the whole
-    // archive. The first two arrays of the last histogram would be the third and fourth GiB.
+    // Sparse weighted histogram whose dense expansion (2 arrays × (MAX_CELLS/2 + 1)) exceeds the archive's MAX_CELLS budget.
     let sparse = format!(
         r#"{{"uhi_schema":1,"axes":[{{"type":"regular","lower":0,"upper":1,"bins":{},"underflow":false,"overflow":false,"circular":false}}],"storage":{{"type":"weighted","index":[[7]],"values":[1],"variances":[2]}}}}"#,
         MAX_CELLS / 2 + 1
@@ -1028,8 +1037,8 @@ fn zip_bombs_in_npy_entries() {
     assert!(e.starts_with("h.json:storage"), "{e}");
 }
 
-/// Shapes without cells are read back as they were written, dense and sparse, whatever the other lengths multiply
-/// to; one cell more or less is refused.
+/// Verifies round-trips of zero-cell `.npy` shapes (dense and sparse) even when non-zero dimensions multiply past
+/// `usize::MAX`, and rejects mismatched payloads or shapes.
 #[test]
 fn npy_shapes_without_cells() {
     let nothing = Axis::new(AxisKind::CategoryInt {

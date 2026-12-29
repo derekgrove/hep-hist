@@ -1,30 +1,31 @@
-//! The one error type of the crate.
+//! Error and result types for `hep-hist`.
 
-/// What went wrong reading, writing, checking or converting a histogram.
+/// Errors returned when reading, writing, validating, or converting a histogram.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// Input that does not follow the UHI schema, or a histogram whose parts do not fit together: `at` is where
-    /// (`axes[1].edges`, `storage.values`, preceded by the histogram's name or zip entry when there is one) and
-    /// `reason` why.
+    /// Input violates the UHI schema, or a histogram has inconsistent components.
+    ///
+    /// `at` identifies the location (e.g., `axes[1].edges` or `storage.values`, prefixed by the histogram name or zip
+    /// entry when applicable) and `reason` explains the violation.
     #[error("{at}{}{reason}", if at.is_empty() { "" } else if at.ends_with(':') { " " } else { ": " })]
     Invalid { at: String, reason: String },
-    /// Something valid that this crate does not read, write or convert, named.
+    /// Valid input or histogram feature that this crate does not support.
     #[error("unsupported: {0}")]
     Unsupported(String),
-    /// Text that is not JSON (`serde_json` says where).
+    /// Invalid JSON syntax (location reported by `serde_json`).
     #[error("JSON syntax: {0}")]
     Json(#[from] serde_json::Error),
-    /// A zip archive that the `zip` crate cannot read or write.
+    /// Error returned by the `zip` crate while reading or writing a zip archive.
     #[error("zip: {0}")]
     Zip(#[from] ::zip::result::ZipError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    /// hep-root's reader failed (feature `root`).
+    /// Error returned by `hep-root` while reading a ROOT file (requires the `root` feature).
     #[cfg(feature = "root")]
     #[error("ROOT: {0}")]
     Root(#[from] hep_root::Error),
-    /// hep-root's writer refused an object or a file (feature `root`).
+    /// Error returned by `hep-root` while writing a ROOT object or file (requires the `root` feature).
     #[cfg(feature = "root")]
     #[error("ROOT writer: {0}")]
     RootWrite(#[from] hep_root::write::WriteError),
@@ -33,7 +34,7 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
-    /// This error with `prefix` before its place: what a part reports of itself, in the whole.
+    /// Prepends `prefix` to the location path of an `Error::Invalid`.
     pub(crate) fn within(self, prefix: &str) -> Error {
         match self {
             Error::Invalid { at, reason } => invalid(join(prefix, &at), reason),
@@ -49,8 +50,8 @@ pub(crate) fn invalid(at: impl Into<String>, reason: impl Into<String>) -> Error
     }
 }
 
-/// `at` and `key` joined as a path: `axes[0]` and `edges` give `axes[0].edges`; after a zip entry's `h.json:`,
-/// no dot.
+/// Joins `at` and `key` into a dotted field path (e.g., `axes[0]` and `edges` -> `axes[0].edges`), omitting the dot
+/// when `at` ends with `:` (such as a zip entry prefix `h.json:`).
 pub(crate) fn join(at: &str, key: &str) -> String {
     if at.is_empty() || at.ends_with(':') || key.is_empty() {
         format!("{at}{key}")

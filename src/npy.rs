@@ -1,22 +1,20 @@
-//! NumPy's `.npy` format, the arrays of a UHI zip file: a magic string, a version, a header (a Python dict literal
-//! naming the dtype, the order and the shape), then the numbers.
+//! NumPy `.npy` reader and writer for UHI zip entries.
 //!
-//! Read: versions 1.0, 2.0 and 3.0; little- and big-endian integers of 1, 2, 4 and 8 bytes, signed and unsigned,
-//! and 32- and 64-bit floats; C and Fortran order (boost-histogram's arrays are often Fortran-ordered). Written:
-//! version 1.0, `<i8` or `<f8`, C order, padded to 64 bytes as `numpy.save` pads it, so that the bytes are those
-//! NumPy writes for the same array.
+//! Reading supports `.npy` versions 1.0, 2.0, and 3.0; little- and big-endian signed/unsigned 1-, 2-, 4-, and 8-byte
+//! integers and 32-/64-bit floats; and both C and Fortran order (`boost-histogram` often emits Fortran-ordered arrays).
+//! Writing emits version 1.0 (`<i8` or `<f8`, C order), padded to a 64-byte boundary to match `numpy.save` byte-for-byte.
 
 use crate::array::{cell_count, column_major, gather, Array, Numbers};
 use crate::error::{invalid, Error, Result};
 use crate::storage::ArrayRef;
 
 const MAGIC: &[u8] = b"\x93NUMPY";
-/// Longer headers than this are refused (NumPy itself refuses those above 10,000 bytes by default).
+/// Maximum accepted `.npy` header size (NumPy defaults to 10,000 bytes).
 const MAX_HEADER: usize = 65_536;
-/// NumPy's own limit on the number of dimensions; a UHI array has at most `MAX_AXES` (64) of them.
+/// Maximum number of dimensions (NumPy's limit; matches `MAX_AXES`).
 const MAX_DIMS: usize = 64;
 
-/// Reads one `.npy` file; `at` names it in errors.
+/// Decodes a single `.npy` buffer; `at` identifies the entry in error messages.
 pub(crate) fn read(bytes: &[u8], at: &str) -> Result<Array> {
     let bad = |reason: String| invalid(at, reason);
     let size = bytes.len();
@@ -84,7 +82,7 @@ pub(crate) fn read(bytes: &[u8], at: &str) -> Result<Array> {
     Ok(Array { shape, numbers })
 }
 
-/// `.npy` bytes of an array of this shape (empty for a single number), as `numpy.save` writes them.
+/// Encodes `array` with `shape` (empty for a scalar) into `.npy` v1.0 bytes matching `numpy.save`.
 pub(crate) fn write(shape: &[usize], array: ArrayRef<'_>) -> Vec<u8> {
     let dims: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
     let shape = match &dims[..] {
@@ -102,14 +100,14 @@ pub(crate) fn write(shape: &[usize], array: ArrayRef<'_>) -> Vec<u8> {
     let mut out = Vec::with_capacity(10 + header.len() + 8 * array.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&[1, 0]);
-    // A shape of at most a few dimensions keeps the header far below 65,536 bytes.
+    // With at most `MAX_AXES` (64) dimensions, the header length is always well under `u16::MAX`.
     out.extend_from_slice(&(header.len() as u16).to_le_bytes());
     out.extend_from_slice(header.as_bytes());
     array.write_le_bytes(&mut out);
     out
 }
 
-/// The kind (`i4`), the size and whether big-endian, of the dtypes read.
+/// Parses a supported NumPy dtype descriptor into `(kind, byte_size, big_endian)`.
 fn dtype(descr: &str) -> Option<(&str, usize, bool)> {
     let (order, kind) = descr.split_at_checked(1)?;
     let size = match kind {
@@ -127,9 +125,9 @@ fn dtype(descr: &str) -> Option<(&str, usize, bool)> {
     }
 }
 
-/// The numbers of a kind that [`dtype`] gives.
+/// Decodes raw numeric bytes for any dtype `kind` returned by [`dtype`].
 pub(crate) fn decode(data: &[u8], kind: &str, big_endian: bool) -> Numbers {
-    /// Each number from its bytes, in little-endian order.
+    /// Decodes fixed-width elements, reversing byte order when `big_endian` is true.
     fn each<const SIZE: usize, T>(
         data: &[u8],
         big_endian: bool,
@@ -159,7 +157,7 @@ pub(crate) fn decode(data: &[u8], kind: &str, big_endian: bool) -> Numbers {
     }
 }
 
-/// The dtype, order and shape of a header such as `{'descr': '<f8', 'fortran_order': False, 'shape': (4, 5), }`.
+/// Parses a Python dict `.npy` header such as `{'descr': '<f8', 'fortran_order': False, 'shape': (4, 5), }`.
 fn parse_header(text: &str) -> Result<(&str, bool, Vec<usize>), String> {
     let mut parser = Parser { text, rest: text };
     let (mut descr, mut fortran, mut shape) = (None, None, None);
@@ -195,10 +193,10 @@ fn parse_header(text: &str) -> Result<(&str, bool, Vec<usize>), String> {
     }
 }
 
-/// Reads the tokens of a Python literal, each after any white space.
+/// Minimal tokenizer for Python dict/tuple literals in `.npy` headers.
 struct Parser<'a> {
     text: &'a str,
-    /// The end of `text` that is still to be read.
+    /// Unparsed suffix of `text`.
     rest: &'a str,
 }
 
@@ -223,7 +221,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Items with commas between them, and maybe one after the last, up to `close`.
+    /// Parses a comma-separated sequence (allowing an optional trailing comma) terminated by `close`.
     fn items(
         &mut self,
         close: &str,
@@ -238,7 +236,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// A quoted string without escapes.
+    /// Parses a single- or double-quoted string literal (escape sequences are rejected).
     fn string(&mut self) -> Result<&'a str, String> {
         let quote = if self.eat("'") {
             '\''

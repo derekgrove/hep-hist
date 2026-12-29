@@ -1,4 +1,4 @@
-//! `metadata` and `writer_info`: maps of strings, numbers and booleans, on a histogram and on each axis.
+//! `metadata` and `writer_info` maps attached to histograms and axes.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,10 +14,10 @@ pub(crate) fn slice_f64_eq_bits(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| f64_eq_bits(x, y))
 }
 
-/// One metadata value: the schema allows a string, a number or a boolean, nothing else (no null, no list).
+/// A single metadata value. The UHI schema allows strings, numbers, and booleans (no null or lists).
 ///
-/// A JSON number is an `Integer` when it is written without a fraction or exponent and fits an `i64`, and a
-/// `Float` otherwise (so an integer above `i64::MAX` becomes the nearest `f64`).
+/// JSON numbers without a fraction or exponent that fit in `i64` are stored as `Integer`; all other numbers
+/// (including integers above `i64::MAX`) become `Float`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataValue {
     String(String),
@@ -27,7 +27,7 @@ pub enum MetadataValue {
 }
 
 impl MetadataValue {
-    /// The string, if this is one.
+    /// Returns the string slice if this value is `MetadataValue::String`.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             MetadataValue::String(s) => Some(s),
@@ -35,7 +35,7 @@ impl MetadataValue {
         }
     }
 
-    /// The integer, if this is an `Integer`.
+    /// Returns the integer if this value is `MetadataValue::Integer`.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             MetadataValue::Integer(i) => Some(*i),
@@ -43,7 +43,7 @@ impl MetadataValue {
         }
     }
 
-    /// The number as `f64`, if this is a `Float` or an `Integer`.
+    /// Returns the numeric value as `f64` if this value is `Float` or `Integer`.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             MetadataValue::Float(x) => Some(*x),
@@ -52,7 +52,7 @@ impl MetadataValue {
         }
     }
 
-    /// The boolean, if this is a `Bool`.
+    /// Returns the boolean if this value is `MetadataValue::Bool`.
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             MetadataValue::Bool(b) => Some(*b),
@@ -101,13 +101,13 @@ metadata_value_from! {
     bool => Bool,
 }
 
-/// A `metadata` map. hist keeps a histogram's and each axis's `name` and `label` here.
+/// Metadata map (`hist` stores histogram and axis `name` and `label` entries here).
 pub type Metadata = BTreeMap<String, MetadataValue>;
 
-/// A `writer_info` map: per library (`boost-histogram`, `hist`, `hep-hist`), that library's own metadata.
+/// Per-library metadata map (keyed by library name such as `boost-histogram`, `hist`, or `hep-hist`).
 pub type WriterInfo = BTreeMap<String, Metadata>;
 
-/// The string under `key`, if there is one.
+/// Returns `metadata[key]` if it is a string.
 pub(crate) fn text<'a>(metadata: &'a Metadata, key: &str) -> Option<&'a str> {
     metadata.get(key).and_then(MetadataValue::as_str)
 }
@@ -123,7 +123,7 @@ pub(crate) fn set_info(
     library.insert(key.to_string(), value.into());
 }
 
-/// The schema's `patternProperties: {".+": ...}` with `additionalProperties: false`: every key is non-empty.
+/// Validates that no key in `metadata` or `writer_info` is empty (per the schema's `patternProperties: {".+": ...}`).
 pub(crate) fn check_keys(metadata: &Metadata, info: &WriterInfo) -> Result<()> {
     let nameless = "a metadata key is empty";
     if metadata.contains_key("") {

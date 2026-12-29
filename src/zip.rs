@@ -1,18 +1,16 @@
-//! The zip form: per histogram `name`, an entry `name.json` holding the histogram as JSON with each array replaced
-//! by the path of an entry of `.npy` data, as `uhi.io.zip.write` lays it out: `name_storage_values.npy` (one per
-//! storage array, plus `name_storage_index.npy` when sparse), `name_axis_0_edges.npy` (the edges of a variable
-//! axis). Categories stay inline, as uhi keeps them. A name may hold `/` (`run1/h` is the entry `run1/h.json`).
+//! UHI zip archive format: each histogram `name` is stored as `name.json` with array values replaced by `.npy` entry
+//! paths matching `uhi.io.zip.write` (`name_storage_values.npy`, `name_storage_index.npy` when sparse,
+//! `name_axis_0_edges.npy` for variable axes; categories stay inline). Names may contain `/` (e.g. `run1/h` ->
+//! `run1/h.json`).
 //!
-//! Entries are written stored (uncompressed) by default, as Python's `zipfile.ZipFile(path, "w")` writes them and
-//! the `uhi` command does, and dated 1980-01-01 so that the same histograms give the same bytes. [`write_with`] and
-//! [`write_file_with`] accept [`WriteOptions`] to enable pure-Rust Deflate compression (`zlib-rs`) or sparse
-//! storage encoding.
+//! Entries are written stored (uncompressed) by default—matching Python's `zipfile.ZipFile(path, "w")` and `uhi`—with
+//! deterministic timestamps (`1980-01-01`) for reproducible bytes. [`write_with`] and [`write_file_with`] accept
+//! [`WriteOptions`] for pure-Rust Deflate compression (`zlib-rs`) and sparse storage encoding.
 //!
-//! Both stored and Deflate-compressed entries are read, with CRC32 checksum verification and streaming
-//! decompression bounds (default [`DEFAULT_MAX_DECOMPRESSED_BYTES`], configurable via
-//! [`ZipReader::with_max_decompressed_bytes`]). Other compression methods are refused with [`Error::Unsupported`]
-//! naming the entry and method. Use [`ZipReader`], [`names`], [`read_one`] or [`read_file_one`] to inspect an
-//! archive or decode selected histograms without touching the rest.
+//! Both stored and Deflate-compressed entries are read with CRC32 verification and streaming decompression limits
+//! (default [`DEFAULT_MAX_DECOMPRESSED_BYTES`], configurable via [`ZipReader::with_max_decompressed_bytes`]). Other
+//! compression methods return [`Error::Unsupported`] naming the entry and method. Use [`ZipReader`], [`names`],
+//! [`read_one`], or [`read_file_one`] to inspect an archive or decode selected histograms without reading siblings.
 //!
 //! ```
 //! use std::io::Cursor;
@@ -159,17 +157,17 @@ pub fn write_file_with<'a, N: AsRef<str>>(
     Ok(())
 }
 
-/// Reads every histogram of a zip archive: each entry whose name ends in `.json`, by the name before `.json`, as
-/// `uhi validate` and `uhi add` find them. An array may be inline in the JSON or the path of a `.npy` entry; each
-/// `.npy` entry is read once at most (a second reference to the same one is refused), and cumulative decompressed
-/// bytes are capped at [`DEFAULT_MAX_DECOMPRESSED_BYTES`].
-/// Sparse storages can make it allocate up to 2 GiB whatever the size of the file; the crate documentation
-/// ("What reading allocates") says what a file can make it allocate.
+/// Reads every histogram in a zip archive (every `*.json` entry, keyed by the stem before `.json`, matching
+/// `uhi validate` and `uhi add`).
+///
+/// Arrays may be inline in JSON or stored in referenced `.npy` entries; each `.npy` entry may be referenced at most
+/// once across the archive, and cumulative decompressed bytes are capped at [`DEFAULT_MAX_DECOMPRESSED_BYTES`].
+/// Sparse storages can allocate up to 2 GiB regardless of file size; see crate-level "What reading allocates".
 pub fn read<R: Read + Seek>(reader: R) -> Result<BTreeMap<String, Histogram>> {
     ZipReader::new(reader)?.read_all()
 }
 
-/// Reads every histogram of the zip file at `path`. As [`read`], sparse storages can make it allocate up to 2 GiB.
+/// Reads every histogram from the zip file at `path`. As with [`read`], sparse storages can allocate up to 2 GiB.
 pub fn read_file(path: impl AsRef<Path>) -> Result<BTreeMap<String, Histogram>> {
     ZipReader::open(path)?.read_all()
 }
@@ -227,9 +225,9 @@ impl<R: Read + Seek> ZipReader<R> {
         let end = end_record(&mut reader, length)?;
         reader.rewind()?;
         let mut zip = ZipArchive::new(reader)?;
-        // Of several entries of one name, ZipArchive keeps the last without a word. None was dropped when it has as
-        // many as the archive's end record counts; that this is the record it went by, the start of the central
-        // directory tells. Otherwise the names in the directory are gone through, to refuse a repeated `.json`.
+        // `ZipArchive` silently keeps only the last entry when names collide. If a plain EOCD record exists at EOF
+        // pointing to the same central directory and its entry count equals `zip.len()`, no entry was deduplicated.
+        // Otherwise, scan the central directory directly to reject duplicate `.json` entries.
         let directory = zip.central_directory_start();
         let counted = end.is_some_and(|(entries, start)| {
             zip.comment().is_empty()
@@ -286,7 +284,8 @@ impl<R: Read + Seek> ZipReader<R> {
                 format!("the zip file has no histogram {name:?}"),
             ));
         }
-        self.read_histogram(name, &mut HashSet::new(), &mut { MAX_CELLS })
+        let mut budget = MAX_CELLS;
+        self.read_histogram(name, &mut HashSet::new(), &mut budget)
     }
 
     /// Decodes every histogram in the archive, enforcing archive-wide `.npy` uniqueness, sparse-storage budget,
@@ -302,8 +301,7 @@ impl<R: Read + Seek> ZipReader<R> {
             .collect()
     }
 
-    /// One histogram, given the `.npy` entries `loaded` before it and the numbers that sparse storages may still
-    /// fill in.
+    /// Decodes a single histogram using shared `loaded` `.npy` tracking and sparse expansion `budget`.
     fn read_histogram(
         &mut self,
         name: &str,
@@ -335,7 +333,7 @@ impl<R: Read + Seek> ZipReader<R> {
             return Err(invalid(at, format!("the zip file has no entry {name:?}")));
         };
         let bad = |what: String| invalid(at, format!("the zip entry {name:?} {what}"));
-        // Raw, the entry's compression method can be checked before opening the decoding reader.
+        // Inspect the raw header first so unsupported compression methods are reported cleanly.
         let method = self.zip.by_index_raw(index)?.compression();
         if !matches!(
             method,
@@ -365,8 +363,8 @@ impl<R: Read + Seek> ZipReader<R> {
                 "claims {declared} bytes, exceeding the remaining decompressed-byte limit of {remaining} (max {limit})"
             )));
         }
-        // Up to one byte more than declared: at the end of the entry the zip crate verifies its checksum, and the
-        // extra byte of one that goes on tells that its header lies.
+        // Read up to `declared + 1` bytes: reaching EOF triggers `zip`'s `Crc32Reader` verification on exact-size
+        // entries, while an extra byte detects an understated header size (zip bomb).
         let mut bytes = Vec::with_capacity(declared.min(MAX_PREALLOC) as usize);
         let read = (&mut file)
             .take(declared.saturating_add(1))
@@ -391,7 +389,7 @@ impl<R: Read + Seek> ZipReader<R> {
     }
 }
 
-/// What an entry that this crate does not read is compressed with.
+/// Formats an unsupported ZIP compression method for error messages.
 fn method_label(method: CompressionMethod) -> String {
     let known = match method {
         CompressionMethod::DEFLATE64 => "Deflate64, method 9",
@@ -405,9 +403,8 @@ fn method_label(method: CompressionMethod) -> String {
     known.into()
 }
 
-/// The number of entries and the start of the central directory (counted from the start of the archive) that the end
-/// record of a plain archive gives: one without a comment, which would follow the record, and without ZIP64, whose
-/// numbers do not fit in it.
+/// Fast-path EOCD parser returning `(entry_count, central_directory_offset)` for a standard non-ZIP64 archive with no
+/// trailing comment; returns `None` otherwise so callers fall back to scanning the central directory.
 fn end_record<R: Read + Seek>(reader: &mut R, length: u64) -> Result<Option<(u64, u64)>> {
     let mut end = [0; 22];
     if length < end.len() as u64 {
@@ -424,7 +421,7 @@ fn end_record<R: Read + Seek>(reader: &mut R, length: u64) -> Result<Option<(u64
     Ok(plain.then_some((entries.into(), start.into())))
 }
 
-/// Refuses an archive with two entries of one `.json` name, going through its central directory from `start`.
+/// Scans central directory headers starting at `start` and rejects archives containing duplicate `.json` entry names.
 fn check_json_names_unique<R: Read + Seek>(reader: &mut R, start: u64) -> Result<()> {
     const HEADER: usize = 46;
     reader.seek(SeekFrom::Start(start))?;
@@ -436,11 +433,11 @@ fn check_json_names_unique<R: Read + Seek>(reader: &mut R, start: u64) -> Result
         if record.len() < HEADER || !record.starts_with(b"PK\x01\x02") {
             return Ok(());
         }
-        // The name, the extra fields and the comment follow, of these lengths.
+        // Lengths of the variable-size filename, extra field, and file comment trailing the 46-byte header.
         let length = |at: usize| u64::from(u16::from_le_bytes([record[at], record[at + 1]]));
         let rest = length(28) + length(30) + length(32);
         (&mut reader).take(rest).read_to_end(&mut record)?;
-        // The zip crate has read the records that the archive counts: this one, which it cannot, is beyond them.
+        // `ZipArchive::new` already validated all real records; a failure here means we ran past the directory.
         let Ok(name) = entry_name(record) else {
             return Ok(());
         };
@@ -451,8 +448,8 @@ fn check_json_names_unique<R: Read + Seek>(reader: &mut R, start: u64) -> Result
     }
 }
 
-/// The name of an entry from its record in the central directory. How it is encoded (UTF-8, CP437, or a Unicode path
-/// in an extra field) is the zip crate's to know: it reads an archive of nothing but this record.
+/// Decodes a single central-directory record's filename by delegating to `ZipArchive` (wrapping the record in a
+/// synthetic 1-entry archive) so UTF-8, CP437, and Info-ZIP Unicode Path extra fields match `zip` exactly.
 fn entry_name(mut record: Vec<u8>) -> Result<String> {
     let size = record.len() as u32;
     record.extend_from_slice(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
@@ -491,7 +488,7 @@ mod tests {
         );
     }
 
-    /// A central directory record of this name, with these flags and extra fields.
+    /// Builds a minimal central-directory record with `name`, `flags`, and `extra`.
     fn record(name: &[u8], flags: u16, extra: &[u8]) -> Vec<u8> {
         let mut record = vec![0; 46];
         record[..4].copy_from_slice(b"PK\x01\x02");

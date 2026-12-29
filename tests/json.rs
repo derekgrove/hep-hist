@@ -1196,8 +1196,8 @@ fn sparse_writing_all_storages_and_dimensions() {
     }
 }
 
-/// Python's words `NaN` and `Infinity` need a pass over the text before it is parsed, which a text without them does
-/// not get: one that has them only inside strings, or in one more metadata value, reads the same.
+/// Verifies that the fast `from_str` path (no `NaN`/`Infinity` tokens) and the streaming substitution path produce
+/// identical histograms and reject the same invalid tokens.
 #[test]
 fn texts_with_and_without_non_finite_words_read_the_same() {
     let text = |more: &str| {
@@ -1220,7 +1220,7 @@ fn texts_with_and_without_non_finite_words_read_the_same() {
         assert_same_histogram(&h, &plain);
         assert_eq!(h.metadata, plain.metadata);
     }
-    // What is wrong is wrong in both, and close to a word is not one.
+    // Malformed or partial non-finite tokens must be rejected by both paths.
     for bad in [
         "nan",
         "NaNs",
@@ -1246,8 +1246,8 @@ fn texts_with_and_without_non_finite_words_read_the_same() {
     }
 }
 
-/// Indented text differs from the compact one only in white space between its parts: strings that look like JSON,
-/// with quotes, backslashes and line ends, are not touched.
+/// Verifies that pretty-printing only inserts whitespace outside JSON strings and preserves embedded quotes,
+/// backslashes, braces, brackets, and control characters verbatim.
 #[test]
 fn indented_text_keeps_strings_that_look_like_json() {
     let hostile = [
@@ -1283,7 +1283,7 @@ fn indented_text_keeps_strings_that_look_like_json() {
     assert_eq!(without_space(&pretty), without_space(&compact));
 }
 
-/// JSON text without the white space outside its strings.
+/// Strips ASCII whitespace outside JSON string literals.
 fn without_space(text: &str) -> String {
     let (mut in_string, mut escaped) = (false, false);
     let keep = |c: &char| {

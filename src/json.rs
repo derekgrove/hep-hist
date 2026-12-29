@@ -1,19 +1,18 @@
-//! The JSON form: one histogram (`{"uhi_schema": 1, ...}`) or a dictionary of named histograms, with the arrays
-//! inline as nested lists.
+//! UHI JSON serialization: either a single histogram (`{"uhi_schema": 1, ...}`) or a map of named histograms, with
+//! arrays stored inline as nested lists.
 //!
-//! Python's `json` module, which `uhi` and boost-histogram use, writes a non-finite number as `NaN`, `Infinity`
-//! or `-Infinity`, and boost-histogram stores NaN in the `variances` of the empty cells of a `weighted_mean`
-//! storage. Those three words are therefore read as numbers, and written the same way, so the files are those
-//! Python's `json` reads and writes; strict JSON parsers refuse them, as they refuse Python's. `serde_json` reads
-//! the text; the writer is this module's own, since `serde_json` writes non-finite numbers as `null`, which the
-//! schema does not allow.
+//! Python's `json` module (used by `uhi` and `boost-histogram`) emits non-finite floats as `NaN`, `Infinity`, and
+//! `-Infinity`, and `boost-histogram` stores `NaN` in empty cells of `weighted_mean.variances`. This module reads and
+//! writes those three tokens directly for Python compatibility (strict JSON parsers reject them). `serde_json`
+//! parses the text; writing uses a custom serializer because `serde_json` encodes non-finite floats as `null`, which
+//! the UHI schema forbids.
 //!
-//! Numbers keep their bits both ways. Each number of the text is read as the `f64` nearest to it (the one Python's
-//! `float()` gives; serde_json's `float_roundtrip`), and each `f64` is written with the fewest digits that read back
-//! as it, always with a fraction or an exponent (`1.0`, `5e-324`), so that Python reads a float. An integer in the
-//! text is read as an integer where the schema allows one (int storages, integer categories, metadata) and as the
-//! `f64` nearest to it elsewhere. The bounds of boost-histogram's Integer axis are the one place a float is written
-//! as an integer: see [`Axis::integer_bounds`].
+//! Floating-point values round-trip bit-for-bit: input numbers are parsed to the nearest `f64` (matching Python's
+//! `float()` via `serde_json/float_roundtrip`), and output `f64` values use the shortest round-trip representation
+//! with a decimal point or exponent (`1.0`, `5e-324`) so Python decodes them as floats. Integer literals stay `i64`
+//! where the schema expects integers (`int` storages, `category_int`, `metadata`) and convert to the nearest `f64`
+//! elsewhere. The bounds of a `boost-histogram` `Integer` axis are the one exception written as JSON integers; see
+//! [`Axis::integer_bounds`].
 //!
 //! ```
 //! use hep_hist::{json, Axis, Histogram, Storage};
@@ -107,7 +106,7 @@ fn read_all<R: Read>(mut reader: R) -> Result<String> {
     Ok(text)
 }
 
-/// The object at the top of a file, and whether it is one histogram (`uhi_schema` at the top).
+/// Parses the top-level JSON object and reports whether it represents a single histogram (`uhi_schema` key present).
 fn parse_file(text: &str) -> Result<(Map, bool)> {
     let map = object(parse(text)?, "")?;
     let single = map.contains_key("uhi_schema");
@@ -115,7 +114,8 @@ fn parse_file(text: &str) -> Result<(Map, bool)> {
 }
 
 fn single(map: Map) -> Result<Histogram> {
-    inline_histogram(Node::Map(map), "", &mut { MAX_CELLS })
+    let mut budget = MAX_CELLS;
+    inline_histogram(Node::Map(map), "", &mut budget)
 }
 
 fn named(map: Map) -> Result<BTreeMap<String, Histogram>> {
@@ -130,10 +130,10 @@ fn named(map: Map) -> Result<BTreeMap<String, Histogram>> {
     map.into_iter().map(read).collect()
 }
 
-/// Reads a file holding one histogram (the form with `uhi_schema` at the top). A file of named histograms is
-/// refused: read it with `from_str_named` or `read_str`.
-/// Sparse storages can make it allocate up to 2 GiB whatever the size of the file; the crate documentation
-/// ("What reading allocates") says what a file can make it allocate.
+/// Reads a single histogram from JSON (`uhi_schema` at top level); rejects named-histogram dictionaries (use
+/// [`from_str_named`] or [`read_str`] instead).
+///
+/// Sparse storages can allocate up to 2 GiB regardless of input size; see crate-level "What reading allocates".
 pub fn from_str(text: &str) -> Result<Histogram> {
     match parse_file(text)? {
         (map, true) => single(map),
@@ -141,10 +141,10 @@ pub fn from_str(text: &str) -> Result<Histogram> {
     }
 }
 
-/// Reads a file holding a dictionary of named histograms. A file holding one histogram is refused: read it with
-/// `from_str` or `read_str`.
-/// Sparse storages can make it allocate up to 2 GiB whatever the size of the file; the crate documentation
-/// ("What reading allocates") says what a file can make it allocate.
+/// Reads a dictionary of named histograms from JSON; rejects single-histogram files (use [`from_str`] or
+/// [`read_str`] instead).
+///
+/// Sparse storages can allocate up to 2 GiB regardless of input size; see crate-level "What reading allocates".
 pub fn from_str_named(text: &str) -> Result<BTreeMap<String, Histogram>> {
     match parse_file(text)? {
         (map, false) => named(map),
@@ -155,8 +155,8 @@ pub fn from_str_named(text: &str) -> Result<BTreeMap<String, Histogram>> {
     }
 }
 
-/// Reads either form of a UHI JSON file (`histograms.schema.json`): one histogram (`uhi_schema` at the top) or
-/// a dictionary of named histograms, in a single pass.
+/// Reads either form of a UHI JSON file (`histograms.schema.json`): a single histogram or a map of named histograms,
+/// in one pass.
 pub fn read_str(text: &str) -> Result<JsonFile> {
     match parse_file(text)? {
         (map, true) => Ok(JsonFile::Single(single(map)?)),
@@ -194,22 +194,22 @@ pub fn read_any_file(path: impl AsRef<Path>) -> Result<JsonFile> {
     read_str(&std::fs::read_to_string(path)?)
 }
 
-/// One histogram as compact JSON, the arrays inline (checked with `Histogram::validate` first).
+/// Serializes one histogram as compact JSON with inline arrays (validates with [`Histogram::validate`] first).
 pub fn to_string(histogram: &Histogram) -> Result<String> {
     to_string_with(histogram, &WriteOptions::default())
 }
 
-/// One histogram as 2-space indented JSON, the arrays inline.
+/// Serializes one histogram as 2-space indented JSON with inline arrays.
 pub fn to_string_pretty(histogram: &Histogram) -> Result<String> {
     to_string_with(histogram, &WriteOptions::new().with_pretty(true))
 }
 
-/// One histogram as compact JSON with sparse storage (`uhi.io.to_sparse` semantics).
+/// Serializes one histogram as compact JSON with sparse storage (`uhi.io.to_sparse` semantics).
 pub fn to_string_sparse(histogram: &Histogram) -> Result<String> {
     to_string_with(histogram, &WriteOptions::new().with_sparse(true))
 }
 
-/// One histogram as JSON with the given [`WriteOptions`].
+/// Serializes one histogram as JSON using `options`.
 pub fn to_string_with(histogram: &Histogram, options: &WriteOptions) -> Result<String> {
     histogram.validate()?;
     let mut out = String::new();
@@ -217,29 +217,30 @@ pub fn to_string_with(histogram: &Histogram, options: &WriteOptions) -> Result<S
     Ok(if options.pretty { prettify(&out) } else { out })
 }
 
-/// Named histograms as one compact JSON object, in the order given. Names must be unique and not empty, and
-/// `uhi_schema` is not a name (it marks the file of one histogram).
+/// Serializes named histograms as a compact JSON object in iteration order.
+///
+/// Names must be unique, non-empty, and not `"uhi_schema"` (which identifies a single-histogram file).
 pub fn to_string_named<'a, N: AsRef<str>>(
     histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
 ) -> Result<String> {
     to_string_named_with(histograms, &WriteOptions::default())
 }
 
-/// Named histograms as one 2-space indented JSON object, in the order given.
+/// Serializes named histograms as a 2-space indented JSON object in iteration order.
 pub fn to_string_named_pretty<'a, N: AsRef<str>>(
     histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
 ) -> Result<String> {
     to_string_named_with(histograms, &WriteOptions::new().with_pretty(true))
 }
 
-/// Named histograms as one compact JSON object with sparse storages (`uhi.io.to_sparse` semantics).
+/// Serializes named histograms as a compact JSON object with sparse storages (`uhi.io.to_sparse` semantics).
 pub fn to_string_named_sparse<'a, N: AsRef<str>>(
     histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
 ) -> Result<String> {
     to_string_named_with(histograms, &WriteOptions::new().with_sparse(true))
 }
 
-/// Named histograms as one JSON object with the given [`WriteOptions`], in the order given.
+/// Serializes named histograms as a JSON object using `options`, in iteration order.
 pub fn to_string_named_with<'a, N: AsRef<str>>(
     histograms: impl IntoIterator<Item = (N, &'a Histogram)>,
     options: &WriteOptions,
@@ -339,19 +340,17 @@ pub(crate) fn check_name(name: &str, names: &mut HashSet<String>) -> Result<()> 
 // ---------------------------------------------------------------------------------------------------------------
 // Reading
 
-/// Where a histogram's arrays are when its JSON gives paths instead of their numbers.
+/// Loader for external array references (e.g., `.npy` zip entries or RNTuple fields) and shared sparse-expansion budget.
 pub(crate) struct Source<'a> {
-    /// Loads the array of a path (a `.npy` entry of a zip file, or a field of an RNTuple), the first argument; the
-    /// second is where the path stands, for errors.
+    /// Loads the array named by `path` (first argument); `at` (second argument) provides the error location.
     pub load: &'a mut dyn FnMut(&str, &str) -> Result<Array>,
-    /// Whether the arrays loaded are flat, whatever the axes (UHI-in-RNTuple).
+    /// True when externally loaded arrays are flattened 1D vectors regardless of axis rank (UHI-in-RNTuple).
     pub flat: bool,
-    /// How many numbers the sparse storages of the file may still fill in, all arrays together: `MAX_CELLS` (2 GiB)
-    /// for a file.
+    /// Remaining dense elements allowed across all sparse storages in the file (initialized to `MAX_CELLS`).
     pub budget: &'a mut usize,
 }
 
-/// One histogram of a JSON file, which holds its arrays inline.
+/// Decodes a histogram from standalone JSON where all arrays must be inline.
 fn inline_histogram(v: Node, at: &str, budget: &mut usize) -> Result<Histogram> {
     let load = &mut |path: &str, at: &str| {
         Err(invalid(at, format!("the array is the path {path:?}, as in a zip file; a JSON file holds its arrays inline")))
@@ -360,7 +359,7 @@ fn inline_histogram(v: Node, at: &str, budget: &mut usize) -> Result<Histogram> 
     histogram(v, at, &mut Source { load, flat, budget })
 }
 
-/// The error of a value that is not what is `expected`.
+/// Builds a type-mismatch `Error::Invalid` at `at`.
 fn unexpected(v: &Node, expected: &str, at: impl Into<String>) -> Error {
     invalid(at, format!("{expected} expected, not {}", v.kind()))
 }
@@ -372,7 +371,7 @@ fn object(v: Node, at: &str) -> Result<Map> {
     }
 }
 
-/// An integer as JSON Schema (draft 7) counts one: any number without a fraction, so `2.0` too.
+/// Extracts an integer per JSON Schema draft 7 (any finite number without a fractional part, e.g. `2.0`).
 fn integral(v: &Node) -> Option<i64> {
     match v {
         Node::Int(i) => Some(*i),
@@ -411,7 +410,7 @@ fn writer_info(v: Node, at: &str) -> Result<WriterInfo> {
     object(v, at)?.into_iter().map(library).collect()
 }
 
-/// The values of a JSON object at `at`, each taken out by its key.
+/// Helper for validating and extracting keys from a JSON object at location `at`.
 struct Fields<'a> {
     map: Map,
     at: &'a str,
@@ -423,12 +422,12 @@ impl<'a> Fields<'a> {
         Ok(Fields { map, at })
     }
 
-    /// The place of a key.
+    /// Formats the location path for child `key`.
     fn at(&self, key: &str) -> String {
         join(self.at, key)
     }
 
-    /// `additionalProperties: false`, and the required keys.
+    /// Enforces `additionalProperties: false` and checks that every `required` key is present.
     fn check(&self, what: &str, allowed: &[&str], required: &[&str]) -> Result<()> {
         if let Some(k) = self.map.keys().find(|k| !allowed.contains(&k.as_str())) {
             let keys = allowed.join(", ");
@@ -441,12 +440,12 @@ impl<'a> Fields<'a> {
         }
     }
 
-    /// The value of a key that `check` requires (null for one that is not there).
+    /// Removes and returns `key` (or `Node::Null` if absent).
     fn take(&mut self, key: &str) -> Node {
         self.map.remove(key).unwrap_or(Node::Null)
     }
 
-    /// The `type` that tells the axes and the storages apart.
+    /// Removes and validates the required string `"type"` discriminator.
     fn take_type(&mut self, what: &str) -> Result<String> {
         match self.map.remove("type") {
             Some(Node::Str(name)) => Ok(name),
@@ -470,7 +469,7 @@ impl<'a> Fields<'a> {
         }
     }
 
-    /// The elements of a list, each `expected` to be something that `element` takes.
+    /// Removes list `key` and converts each element with `element`, using `expected` in mismatch errors.
     fn take_list<T>(
         &mut self,
         key: &str,
@@ -485,7 +484,7 @@ impl<'a> Fields<'a> {
             .collect()
     }
 
-    /// `metadata` and `writer_info`, which a histogram and each of its axes may have.
+    /// Removes optional `metadata` and `writer_info` maps.
     fn take_metadata(&mut self) -> Result<(Metadata, WriterInfo)> {
         let (m, w) = (self.map.remove("metadata"), self.map.remove("writer_info"));
         let m = m.map(|v| metadata(v, &self.at("metadata"))).transpose()?;
@@ -494,7 +493,7 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// One histogram; `at` names it in errors.
+/// Decodes one histogram from a parsed JSON node; `at` prefixes error locations.
 pub(crate) fn histogram(v: Node, at: &str, source: &mut Source<'_>) -> Result<Histogram> {
     let mut fields = Fields::new(v, at)?;
     fields.check(
@@ -531,7 +530,7 @@ pub(crate) fn histogram(v: Node, at: &str, source: &mut Source<'_>) -> Result<Hi
         metadata,
         writer_info,
     };
-    // All but the storage, which is read into the axes' shape once that is known to be sound.
+    // Validate axes, cell counts, and metadata before allocating or decoding storage arrays.
     h.validate().map_err(|e| e.within(at))?;
     let storage_at = fields.at("storage");
     h.storage = storage(fields.take("storage"), &storage_at, &h.shape(true), source)?;
@@ -613,7 +612,7 @@ fn axis(v: Node, at: &str, source: &mut Source<'_>) -> Result<Axis> {
     Ok(axis)
 }
 
-/// The storage of a histogram whose axes have the lengths `shape`, their product at most `MAX_CELLS`.
+/// Decodes a histogram storage for validated axis extents `shape` (whose product is at most `MAX_CELLS`).
 fn storage(v: Node, at: &str, shape: &[usize], source: &mut Source<'_>) -> Result<Storage> {
     let mut fields = Fields::new(v, at)?;
     let name = fields.take_type("a storage")?;
@@ -656,7 +655,7 @@ fn storage(v: Node, at: &str, shape: &[usize], source: &mut Source<'_>) -> Resul
             let reason = "a histogram without axes is always dense (no index)";
             return Err(invalid(index_at, reason));
         }
-        // `cells` is at most MAX_CELLS and `keys` at most 4 long.
+        // `cells <= MAX_CELLS` and `keys.len() <= 4`, so `cells * keys.len()` cannot overflow.
         let left = source.budget.checked_sub(cells * keys.len());
         *source.budget = left.ok_or_else(|| {
             invalid(
@@ -674,7 +673,7 @@ fn storage(v: Node, at: &str, shape: &[usize], source: &mut Source<'_>) -> Resul
     for (key, values) in storage.arrays_mut() {
         let at = fields.at(key);
         let (array, inline) = array(fields.take(key), &at, source)?;
-        let (fits, whole) = match &filled {
+        let (fits, expected) = match &filled {
             Some(filled) => (
                 array.shape == [filled.len()],
                 format!("the {} filled cells of the index", filled.len()),
@@ -685,7 +684,7 @@ fn storage(v: Node, at: &str, shape: &[usize], source: &mut Source<'_>) -> Resul
             ),
         };
         if !fits {
-            let reason = format!("an array of shape {:?} for {whole}", array.shape);
+            let reason = format!("an array of shape {:?} for {expected}", array.shape);
             return Err(invalid(at, reason));
         }
         let filled = filled.as_deref();
@@ -702,9 +701,11 @@ fn storage(v: Node, at: &str, shape: &[usize], source: &mut Source<'_>) -> Resul
     Ok(storage)
 }
 
-/// Whether an array of shape `found` holds the cells of axes of lengths `shape`. One loaded has their shape, or is
-/// flat where the source's arrays are. Nested lists stop at the first length of 0: those of `[0, 5]` are `[]` (`[0]`)
-/// and those of `[2, 0, 5]` are `[[], []]` (`[2, 0]`). Without axes, the one cell may also be in a list.
+/// Checks whether an array of shape `found` matches axis extents `shape`.
+///
+/// Inline JSON nested lists terminate at the first zero-length axis (`[0, 5]` serializes as `[]` with shape `[0]`,
+/// and `[2, 0, 5]` as `[[], []]` with shape `[2, 0]`). External flat sources (RNTuple) match `[cell_count(shape)]`.
+/// Scalar (0D) histograms accept either `[]` or `[1]`.
 fn fits_axes(found: &[usize], shape: &[usize], inline: bool, flat: bool) -> bool {
     let first_empty = shape.iter().position(|&length| length == 0);
     found == shape
@@ -713,7 +714,7 @@ fn fits_axes(found: &[usize], shape: &[usize], inline: bool, flat: bool) -> bool
         || !inline && flat && found == [cell_count(shape)]
 }
 
-/// The positions of the cells that a sparse storage fills, from its index: of shape (axes, filled cells).
+/// Decodes a sparse storage `index` of shape `(axes, filled_cells)` into unique flat cell positions.
 fn filled_cells(
     index: Node,
     at: &str,
@@ -747,7 +748,7 @@ fn filled_cells(
                     ),
                 ));
             }
-            // Beyond `usize` only when a later axis has no cells, whose index is then refused.
+            // Saturation can occur only when a later axis has extent 0, in which case its index check fails.
             position = position.saturating_mul(extent).saturating_add(i as usize);
         }
         if std::mem::replace(&mut seen[position], true) {
@@ -761,7 +762,8 @@ fn filled_cells(
     Ok(positions)
 }
 
-/// The array of all cells: `empty` but for the `numbers` of the `filled` ones, or `numbers` when it holds them all.
+/// Scatters sparse `numbers` into a dense `cells`-length vector initialized to `empty`, or returns dense `numbers`
+/// unchanged when `filled` is `None`.
 fn fill_in<T: Copy>(numbers: Vec<T>, filled: Option<&[usize]>, cells: usize, empty: T) -> Vec<T> {
     let Some(filled) = filled else {
         return numbers;
@@ -773,8 +775,8 @@ fn fill_in<T: Copy>(numbers: Vec<T>, filled: Option<&[usize]>, cells: usize, emp
     all
 }
 
-/// A data array: nested lists, a single number (a histogram without axes), or the path of an array to load; and
-/// whether its numbers were inline in the JSON.
+/// Decodes a data array from inline nested lists, a scalar number (0D histogram), or an external path string,
+/// returning `(array, is_inline)`.
 fn array(v: Node, at: &str, source: &mut Source<'_>) -> Result<(Array, bool)> {
     let numbers = match v {
         Node::Array(array) => return Ok((*array, true)),
@@ -792,8 +794,7 @@ fn array(v: Node, at: &str, source: &mut Source<'_>) -> Result<(Array, bool)> {
     Ok((Array { shape, numbers }, true))
 }
 
-/// Why nested lists that hold something other than numbers, or are not rectangular, are not an array: the shape
-/// their first elements give, and the first element that does not fit it.
+/// Explains why a `Node::List` is not a rectangular numeric array, naming the inferred shape and first mismatch.
 fn not_rectangular(v: Node) -> String {
     let mut shape = vec![];
     let mut first = Some(&v);
@@ -807,7 +808,7 @@ fn not_rectangular(v: Node) -> String {
     misfit(v, &shape, 0).unwrap_or_else(|| "a list that is not rectangular".into())
 }
 
-/// The first element of `v`, at `depth`, that does not fit `shape`.
+/// Finds the first element of `v` at `depth` that violates `shape`.
 fn misfit(v: Node, shape: &[usize], depth: usize) -> Option<String> {
     let kind = v.kind();
     let found = match (v.into_elements(), shape.get(depth)) {
@@ -828,13 +829,16 @@ fn misfit(v: Node, shape: &[usize], depth: usize) -> Option<String> {
 // ---------------------------------------------------------------------------------------------------------------
 // Writing
 
-/// Writes an array where it belongs and, into the JSON, either its numbers or the path it can be found by: given the
-/// JSON so far, the axis the array is of (`None` for the storage), its key, its shape, and its numbers.
+/// Callback that writes a histogram array to its target (inline JSON, `.npy` zip entry, or RNTuple column) and
+/// appends either the inline values or the reference path into `out`.
+///
+/// Arguments: `(json_out, axis_index_or_none_for_storage, key, shape, values)`.
 pub(crate) type ArraySink<'a> =
     dyn FnMut(&mut String, Option<usize>, &str, &[usize], ArrayRef<'_>) + 'a;
 
-/// Writes compact JSON for `h` with `sink` writing its arrays; when `sparse` is true, applies UHI 1.2.1 `to_sparse`
-/// semantics (keeping scalar and empty histograms unchanged).
+/// Writes compact JSON for `h`, delegating array encoding to `sink`.
+///
+/// When `sparse` is `true`, applies UHI 1.2.1 `to_sparse` semantics (scalar and empty histograms remain unchanged).
 pub(crate) fn write_histogram(
     out: &mut String,
     h: &Histogram,
@@ -888,7 +892,7 @@ pub(crate) fn write_histogram(
     out.push_str("}}");
 }
 
-/// Cell positions kept by `uhi.io.to_sparse`: any cell whose arrays differ from those of an empty one (`0` / `0.0`,
+/// Returns flat cell indices retained by `uhi.io.to_sparse` (any cell differing from its empty default: `0`/`0.0`,
 /// or `NaN` for `weighted_mean.variances`).
 fn sparse_positions(storage: &Storage, cells: usize) -> Vec<usize> {
     let mut filled = vec![false; cells];
@@ -948,7 +952,7 @@ fn push_axis(out: &mut String, axis: &Axis, push_edges: &mut dyn FnMut(&mut Stri
     out.push('}');
 }
 
-/// `metadata` and `writer_info`, when not empty (as `uhi` leaves an empty `metadata` out).
+/// Appends `writer_info` and `metadata` fields when non-empty (matching `uhi`, which omits empty maps).
 fn push_metadata(out: &mut String, metadata: &Metadata, writer_info: &WriterInfo) {
     fn push_map(out: &mut String, metadata: &Metadata) {
         push_items(out, "{}", metadata, |out, (key, value)| {
@@ -976,7 +980,7 @@ fn push_metadata(out: &mut String, metadata: &Metadata, writer_info: &WriterInfo
     }
 }
 
-/// The items, each written by `push`, with commas between them and the two `brackets` around them.
+/// Writes `items` separated by commas and wrapped in the two single-byte delimiters in `brackets` (`"[]"` or `"{}"`).
 fn push_items<T>(
     out: &mut String,
     brackets: &str,
@@ -993,7 +997,7 @@ fn push_items<T>(
     out.push_str(&brackets[1..]);
 }
 
-/// The [`ArraySink`] of a JSON file, which holds its arrays inline.
+/// [`ArraySink`] implementation for standalone JSON files (writes arrays inline).
 fn push_inline(
     out: &mut String,
     _axis: Option<usize>,
@@ -1007,7 +1011,7 @@ fn push_inline(
     }
 }
 
-/// The numbers as nested lists of this shape (a single number for the shape of a histogram without axes).
+/// Recursively writes `numbers` as nested JSON lists matching `shape` (a scalar number when `shape` is empty).
 fn push_nested<T: Copy>(
     out: &mut String,
     shape: &[usize],
@@ -1035,20 +1039,20 @@ fn push_i64(out: &mut String, i: i64) {
     let _ = write!(out, "{i}");
 }
 
-/// A number as Python's `json` reads it back: the shortest digits that give the same `f64`, with a fraction or an
-/// exponent so that it is read as a float (`1.0`, `1e-7`), and `NaN`, `Infinity`, `-Infinity`.
+/// Formats an `f64` for Python's `json` module: shortest round-trip representation with a decimal point or exponent
+/// (`1.0`, `1e-7`), or `NaN` / `Infinity` / `-Infinity`.
 fn push_f64(out: &mut String, x: f64) {
     if x.is_nan() {
         out.push_str("NaN");
     } else if x.is_infinite() {
         out.push_str(if x > 0.0 { "Infinity" } else { "-Infinity" });
     } else {
-        // Debug formatting is the shortest round trip, and always marks a float (`1.0`, `1e20`).
+        // `f64::Debug` emits the shortest round-trip float literal (always containing `.` or `e`).
         let _ = write!(out, "{x:?}");
     }
 }
 
-/// A JSON string literal.
+/// Appends `s` as an escaped JSON string literal.
 pub(crate) fn push_string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
@@ -1067,7 +1071,7 @@ pub(crate) fn push_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Formats compact JSON produced by this module with 2-space indentation, keeping `NaN`/`Infinity`/`-Infinity`,
+/// Formats compact JSON produced by this module with 2-space indentation, preserving `NaN`/`Infinity`/`-Infinity`,
 /// strings, and numbers verbatim.
 fn prettify(compact: &str) -> String {
     let bytes = compact.as_bytes();
@@ -1080,13 +1084,13 @@ fn prettify(compact: &str) -> String {
             escaped = byte == b'\\' && !escaped;
             continue;
         }
-        // Each item starts a line, and so does the bracket after the last; `{}` and `[]` stay together.
+        // Start each item and closing delimiter on its own line; keep empty `{}` and `[]` compact.
         let end = match byte {
             b'{' | b'[' if !matches!(bytes.get(k + 1), Some(b'}' | b']')) => {
                 depth += 1;
                 k + 1
             }
-            b'}' | b']' if !matches!(bytes[k - 1], b'{' | b'[') => {
+            b'}' | b']' if k > 0 && !matches!(bytes[k - 1], b'{' | b'[') => {
                 depth -= 1;
                 k
             }
@@ -1115,17 +1119,25 @@ mod tests {
 
     type Arrays = BTreeMap<String, Array>;
 
-    /// Reads JSON whose arrays may be paths into `arrays`.
+    /// Reads JSON whose arrays may reference entries in `arrays`.
     fn read(text: &str, arrays: &Arrays, flat: bool) -> Result<Histogram> {
         let load = &mut |path: &str, at: &str| {
             let array = arrays.get(path).cloned();
             array.ok_or_else(|| invalid(at, format!("missing {path:?}")))
         };
-        let budget = &mut { MAX_CELLS };
-        histogram(parse(text)?, "", &mut Source { load, flat, budget })
+        let mut budget = MAX_CELLS;
+        histogram(
+            parse(text)?,
+            "",
+            &mut Source {
+                load,
+                flat,
+                budget: &mut budget,
+            },
+        )
     }
 
-    /// JSON with paths, and the arrays it names, flattened as an RNTuple holds them.
+    /// Serializes `h` with external field references and flattened 1D arrays (as stored in an RNTuple).
     fn write_flat(h: &Histogram, sparse: bool) -> (String, Arrays) {
         let (mut text, mut arrays) = (String::new(), Arrays::new());
         write_histogram(&mut text, h, sparse, &mut |out, axis, key, _, array| {

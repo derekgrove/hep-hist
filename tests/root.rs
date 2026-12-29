@@ -2484,7 +2484,7 @@ fn sparse(class_name: &str, axes: Vec<RootAxis>, bins: &[(&[i32], f64)]) -> Spar
     }
 }
 
-/// Bin counts whose cells are beyond any memory, alone or multiplied, are refused at once and with a reason.
+/// Verifies immediate, overflow-safe rejection of ROOT histograms with excessive or overflowing bin counts.
 #[test]
 fn overflowing_products_of_bin_counts_are_refused() {
     let started = std::time::Instant::now();
@@ -2503,21 +2503,21 @@ fn overflowing_products_of_bin_counts_are_refused() {
             assert!(matches!(e, Err(Error::Invalid { .. })), "{bins}: {e:?}");
         }
     }
-    // The product, beyond 2^64, comes back to a small number when it wraps: 2^16 * 2^16 * 2^16 * 2^16 = 0.
+    // Wrapping product equals 0 modulo 2^64 (`(2^16)^4 = 2^64`), so unchecked multiplication would falsely succeed.
     let axes = vec![root_axis("a", "", (1 << 16) - 2, 0.0, 1.0); 4];
     let e = Histogram::try_from(&sparse("THnSparseD", axes, &[(&[1; 4], 1.0)])).unwrap_err();
     assert!(
         e.to_string().contains("make more than 268435456 cells"),
         "{e}"
     );
-    // Too many axes, before any of them is looked at.
+    // Axis count limit is enforced before inspecting individual axes.
     let axes = vec![root_axis("a", "", usize::MAX, 0.0, 1.0); MAX_AXES + 1];
     let e = Histogram::try_from(&sparse("THnSparseD", axes, &[])).unwrap_err();
     assert_eq!(e.to_string(), "s: 65 axes (at most 64)");
     assert!(started.elapsed().as_secs_f64() < 1.0);
 }
 
-/// Coordinates of sparse bins, at the bounds and beyond, name the bin and the axis.
+/// Verifies boundary, duplicate, and rank-mismatch checks on `THnSparse` bin coordinates, plus non-integral values.
 #[test]
 fn coordinates_of_sparse_bins() {
     let axes = || {
@@ -2564,7 +2564,7 @@ fn coordinates_of_sparse_bins() {
         assert!(matches!(e, Error::Invalid { .. }), "{e:?}");
         assert_eq!(e.to_string(), format!("s: {expected}"));
     }
-    // The corners, in any order; what is in the underflow of the labelled axis is dropped, even twice.
+    // Valid corners in arbitrary order; bins in a labelled axis's underflow are dropped (even if repeated).
     let corners: [(&[i32], f64); 6] = [
         (&[3, 3], 4.0),
         (&[1, 0], 9.0),
@@ -2577,7 +2577,7 @@ fn coordinates_of_sparse_bins() {
     let mut expected = vec![0; 12];
     (expected[0], expected[2], expected[9], expected[11]) = (1, 2, 3, 4);
     assert_eq!(h.storage, Storage::Int { values: expected });
-    // Contents that an integer class cannot have.
+    // Non-integral or out-of-range contents are rejected for integer histogram classes.
     for x in [0.5, f64::NAN, f64::INFINITY, 9.3e18, -9.3e18] {
         let bins: [(&[i32], f64); 2] = [(&[1, 1], 1.0), (&[2, 2], x)];
         let e = Histogram::try_from(&sparse("THnSparseL", axes(), &bins)).unwrap_err();
@@ -2590,7 +2590,7 @@ fn coordinates_of_sparse_bins() {
     }
 }
 
-/// Axes of ROOT objects with edges out of order, too few or too many, not finite, and labels that do not fit.
+/// Verifies rejection of invalid ROOT axis edges (unsorted, non-finite, wrong count) and malformed bin labels.
 #[test]
 fn faults_of_root_axes() {
     let nan = f64::NAN;
@@ -2663,7 +2663,7 @@ fn faults_of_root_axes() {
     }
 }
 
-/// Arrays of a ROOT object of another length than its axes give, each named.
+/// Verifies that mismatched array lengths in ROOT histograms and profiles report the offending array by name.
 #[test]
 fn root_arrays_of_other_lengths() {
     let h = |contents: usize, sumw2: usize| {
@@ -2714,8 +2714,8 @@ fn root_arrays_of_other_lengths() {
     }
 }
 
-/// The text and the arrays of an RNTuple are checked as those of the other forms are: nesting, products of lengths
-/// that overflow, indices, edges, integers.
+/// Verifies hostile-input validation on UHI-in-RNTuple payloads (deep nesting, bad sparse indices, non-integral int
+/// values, invalid edges, and overflowing shape products).
 #[test]
 fn hostile_rntuples() {
     let error = |uhi: &str, arrays: &[(&str, FieldSpec, EntryValue)]| {

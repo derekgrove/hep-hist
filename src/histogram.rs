@@ -1,4 +1,4 @@
-//! A histogram: axes, storage, metadata and writer information, as one UHI histogram holds them.
+//! Core [`Histogram`] type: axes, storage, metadata, writer info, slicing, and merging.
 
 use crate::array::{cell_count, row_major, walk};
 use crate::axis::Axis;
@@ -9,23 +9,22 @@ use crate::metadata::{
 };
 use crate::storage::{deviations, weighted_denominator, ArrayMut, ArrayRef, Storage, StorageType};
 
-/// The most cells (flow bins included) a histogram may have: 2^28, so 2 GiB for one `f64` array. A file whose
-/// axes describe more is refused before its storage is read. It is also the most numbers the sparse storages of
-/// one file may fill in, all together: a small file can make the reader allocate 2 GiB that way (see the crate
-/// documentation, "What reading allocates").
+/// Maximum number of cells (flow bins included) allowed in a histogram: 2^28 (2 GiB for one `f64` array).
+///
+/// Files describing larger histograms are rejected before allocating storage. This also caps the total number of
+/// dense elements expanded across all sparse storages in a single file (see crate-level "What reading allocates").
 pub const MAX_CELLS: usize = 1 << 28;
 
-/// The most axes a histogram may have: 64, NumPy 2's limit on the dimensions of an array.
+/// Maximum number of axes allowed in a histogram: 64 (matching NumPy 2's dimension limit).
 pub const MAX_AXES: usize = 64;
 
-/// The name under which this crate records itself in `writer_info`.
+/// Library name recorded in `writer_info` by this crate.
 pub const WRITER: &str = "hep-hist";
 
-/// A histogram of any number of axes (none: one cell).
+/// A UHI histogram with any number of axes (0 axes = 1 scalar cell).
 ///
-/// The storage's arrays hold every cell, flow bins included, in row-major order (the last axis fastest): the
-/// shape is `shape(true)`. `values(false)` and `variances(false)` leave the flow bins out, as `h.values()` does in
-/// hist.
+/// Storage arrays hold all cells, including flow bins, in row-major order (last axis fastest) with shape
+/// `shape(true)`. Calling `values(false)` or `variances(false)` strips flow bins, matching `hist`'s `h.values()`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Histogram {
     pub axes: Vec<Axis>,
@@ -35,9 +34,8 @@ pub struct Histogram {
 }
 
 impl Histogram {
-    /// A histogram of these axes and this storage, checked with `validate`, with `writer_info` naming this crate
-    /// and its version (`{"hep-hist": {"version": "0.3.0"}}`), as the specification asks of a library that
-    /// creates a histogram.
+    /// Creates and validates a histogram, recording this crate and version in `writer_info`
+    /// (`{"hep-hist": {"version": "0.3.0"}}`) as required by the UHI specification.
     pub fn new(axes: Vec<Axis>, storage: Storage) -> Result<Histogram> {
         let h = Histogram {
             axes,
@@ -50,19 +48,19 @@ impl Histogram {
         Ok(h)
     }
 
-    /// A histogram of these axes with every cell zero (as `Storage::zeros`).
+    /// Creates a zero-initialized histogram for `axes` and `storage_type` (see [`Storage::zeros`]).
     pub fn zeros(axes: Vec<Axis>, storage_type: StorageType) -> Result<Histogram> {
         let cells = checked_cells("axes", &axes)?;
         Histogram::new(axes, Storage::zeros(storage_type, cells))
     }
 
-    /// This histogram with `metadata[key] = value`: hist reads `name` and `label`.
+    /// Sets `metadata[key] = value` (`hist` reads `name` and `label`).
     pub fn with_metadata(mut self, key: &str, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.to_string(), value.into());
         self
     }
 
-    /// This histogram with `writer_info[library][key] = value`.
+    /// Sets `writer_info[library][key] = value`.
     pub fn with_writer_info(
         mut self,
         library: &str,
@@ -83,8 +81,8 @@ impl Histogram {
         text(&self.metadata, "label")
     }
 
-    /// Checks every axis (`Axis::validate`), the number of axes (at most `MAX_AXES`) and of cells (at most
-    /// `MAX_CELLS`), that each storage array holds one number per cell, and that no metadata key is empty.
+    /// Validates every axis ([`Axis::validate`]), axis count (`<= MAX_AXES`), total cell count (`<= MAX_CELLS`),
+    /// storage array lengths, and non-empty metadata keys.
     pub fn validate(&self) -> Result<()> {
         if self.axes.len() > MAX_AXES {
             return Err(invalid(
@@ -111,8 +109,8 @@ impl Histogram {
         check_keys(&self.metadata, &self.writer_info)
     }
 
-    /// The length along each axis: with `flow`, of the storage (the bins and the flow bins each axis has),
-    /// otherwise of the bins alone.
+    /// Returns the length along each axis: storage extents (bins + flow) when `flow` is `true`, or bin counts alone
+    /// when `flow` is `false`.
     pub fn shape(&self, flow: bool) -> Vec<usize> {
         self.axes
             .iter()
@@ -120,15 +118,17 @@ impl Histogram {
             .collect()
     }
 
-    /// The number of cells, with or without the flow bins (1 for a histogram without axes; 0 if any axis has length
-    /// 0; `usize::MAX` if the product overflows, which `validate` refuses).
+    /// Returns the total number of cells, with or without flow bins (`1` for a 0D histogram, `0` if any axis has
+    /// length `0`, saturating at `usize::MAX` on overflow).
     pub fn cells(&self, flow: bool) -> usize {
         cell_count(&self.shape(flow))
     }
 
-    /// The position in the storage arrays of the cell at `index` (one index per axis). With `flow`, 0 is an
-    /// axis's underflow bin when it has one; without, 0 is its first bin and flow bins cannot be named. `None` when
-    /// there are not as many indices as axes or one is out of range.
+    /// Returns the flat storage index for multi-dimensional `index` (one entry per axis).
+    ///
+    /// When `flow` is `true`, `0` addresses an axis's underflow bin (if enabled); when `flow` is `false`, `0`
+    /// addresses its first non-flow bin. Returns `None` if `index.len() != self.axes.len()` or any coordinate is out
+    /// of bounds.
     pub fn position(&self, index: &[usize], flow: bool) -> Option<usize> {
         if index.len() != self.axes.len() {
             return None;
@@ -150,12 +150,12 @@ impl Histogram {
         Some(position)
     }
 
-    /// The cells of `array` (one number per cell, flow bins included, as the storage holds them), without the
-    /// flow bins when `flow` is false: what hist's `values(flow=False)` keeps of `values(flow=True)`.
+    /// Extracts cells from `array` (length `cells(true)`, flow bins included), stripping flow bins when `flow` is
+    /// `false` (matching `hist`'s `values(flow=False)`).
     ///
     /// # Panics
     ///
-    /// If `array` does not hold `cells(true)` numbers.
+    /// Panics if `array.len() != self.cells(true)`.
     pub fn select<T: Copy>(&self, array: &[T], flow: bool) -> Vec<T> {
         assert_eq!(
             array.len(),
@@ -174,7 +174,7 @@ impl Histogram {
         let strides = row_major(&self.shape(true));
         let first_bin = |(a, stride): (&Axis, &usize)| a.underflow() as usize * stride;
         let start = self.axes.iter().zip(&strides).map(first_bin).sum();
-        // From the last axis with flow bins on, the bins are contiguous.
+        // Cells from the last axis with flow bins onward form contiguous runs.
         let run = bins[last] * strides[last];
         let mut out = Vec::with_capacity(cell_count(&bins));
         walk(&bins[..last], &strides[..last], start, &mut |k| {
@@ -183,7 +183,8 @@ impl Histogram {
         out
     }
 
-    /// The array `key` of the storage as `f64`, if its type has one; what [`Storage::zeros`] gives if it is empty.
+    /// Returns storage array `key` as `Vec<f64>` if present for this storage type (allocating defaults for
+    /// [`Storage::Empty`]).
     fn array(&self, key: &str, flow: bool) -> Option<Vec<f64>> {
         let storage_type = self.storage.storage_type();
         if self.storage.is_empty() {
@@ -323,7 +324,7 @@ impl Histogram {
     }
 }
 
-/// Adds the cells of `other` to those of `sum`: storages of one type and length, neither [`Storage::Empty`].
+/// Adds cells of `other` into `sum` in place (same storage type and length, neither [`Storage::Empty`]).
 fn add_storage(sum: &mut Storage, other: &Storage) -> Result<()> {
     match (sum, other) {
         (
@@ -382,8 +383,7 @@ fn add_storage(sum: &mut Storage, other: &Storage) -> Result<()> {
     Ok(())
 }
 
-/// A cell of a profile: its sum of weights (its counts, if they are not weighted), their mean, and the sum of squared
-/// deviations from it.
+/// Running moments for a single profile cell: weight (or count), mean, and sum of squared deviations.
 struct Moments {
     weight: f64,
     mean: f64,
@@ -391,7 +391,7 @@ struct Moments {
 }
 
 impl Moments {
-    /// A cell of a `mean` storage.
+    /// Constructs moments from a `mean` storage cell.
     fn counted(weight: f64, mean: f64, variance: f64) -> Moments {
         let deviations = if weight > 1.0 && variance.is_finite() {
             variance * (weight - 1.0)
@@ -405,7 +405,7 @@ impl Moments {
         }
     }
 
-    /// A cell of a `weighted_mean` storage.
+    /// Constructs moments from a `weighted_mean` storage cell.
     fn weighted(weight: f64, squares: f64, mean: f64, variance: f64) -> Moments {
         Moments {
             weight,
@@ -414,7 +414,7 @@ impl Moments {
         }
     }
 
-    /// The moments of the fills of both cells (the parallel-variance formula of Chan and West).
+    /// Combines two profile cells using the Chan/West parallel-variance formula.
     fn merge(self, other: Moments) -> Moments {
         let (a, b, weight) = (self.weight, other.weight, self.weight + other.weight);
         let mean = if weight == 0.0 {
@@ -439,10 +439,10 @@ impl Moments {
     }
 }
 
-// Each of the two loops below is a function of its own: inside the `match` of `add_storage` the compiler makes them
-// half as fast.
+// Keep these loops in separate functions; inlining them inside `add_storage`'s match causes LLVM to generate ~2x
+// slower code.
 
-/// Merges the counts, means and variances of `mean` storages.
+/// Merges counts, means, and variances for `mean` storages in place.
 fn merge_means(
     [counts, means, variances]: [&mut [f64]; 3],
     [other_counts, other_means, other_variances]: [&[f64]; 3],
@@ -463,7 +463,7 @@ fn merge_means(
     }
 }
 
-/// Merges the sums of weights and of their squares, the means and the variances of `weighted_mean` storages.
+/// Merges weight sums, squared-weight sums, means, and variances for `weighted_mean` storages in place.
 fn merge_weighted_means(
     [weights, squares, means, variances]: [&mut [f64]; 4],
     [other_weights, other_squares, other_means, other_variances]: [&[f64]; 4],
@@ -485,8 +485,8 @@ fn merge_weighted_means(
     }
 }
 
-/// The cells of a histogram of these axes, flow bins included. Each length and their product are at most `MAX_CELLS`;
-/// `at` names the axes in the error.
+/// Computes the total cell count (flow bins included) for `axes`, rejecting any individual axis extent or product
+/// above `MAX_CELLS`. `at` labels the axes in error messages.
 pub(crate) fn checked_cells(at: &str, axes: &[Axis]) -> Result<usize> {
     let lengths: Vec<usize> = axes.iter().map(Axis::extent).collect();
     let cells = cell_count(&lengths);

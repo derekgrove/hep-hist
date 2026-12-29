@@ -1,6 +1,5 @@
-//! The five axis types of the schema, with their flow bins.
+//! The five UHI axis types and their flow bins.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -8,11 +7,11 @@ use std::hash::Hash;
 use crate::error::{invalid, Result};
 use crate::histogram::MAX_CELLS;
 use crate::metadata::{
-    check_keys, metadata_eq_bits, set_info, slice_f64_eq_bits, text, writer_info_eq_bits, Metadata,
-    MetadataValue, WriterInfo,
+    check_keys, f64_eq_bits, metadata_eq_bits, set_info, slice_f64_eq_bits, text,
+    writer_info_eq_bits, Metadata, MetadataValue, WriterInfo,
 };
 
-/// One axis: its type with that type's bins and flags, and its own `metadata` and `writer_info`.
+/// A single histogram axis: its kind (bins and flags) plus its `metadata` and `writer_info`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Axis {
     pub kind: AxisKind,
@@ -20,14 +19,14 @@ pub struct Axis {
     pub writer_info: WriterInfo,
 }
 
-/// The axis types of `uhi_schema` 1.
+/// The five axis kinds defined by `uhi_schema` 1.
 ///
-/// Along each axis the storage holds, in order: the underflow bin (when there is one), the bins, the overflow bin
-/// (when there is one). A category axis's `flow` bin is at the overflow position; a boolean axis has two bins
-/// (false, true) and no flow.
+/// Along each axis, storage arrays lay out bins in order: underflow (if enabled), regular bins, then overflow (if
+/// enabled). A category axis's `flow` bin occupies the overflow slot; a boolean axis has two bins (`false`, `true`)
+/// and no flow bins.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AxisKind {
-    /// `"regular"`: `bins` equal bins from `lower` to `upper`.
+    /// `"regular"`: `bins` uniform bins spanning `[lower, upper)`.
     Regular {
         bins: usize,
         lower: f64,
@@ -36,35 +35,36 @@ pub enum AxisKind {
         overflow: bool,
         circular: bool,
     },
-    /// `"variable"`: the bins between consecutive `edges`.
+    /// `"variable"`: bins bounded by consecutive `edges`.
     Variable {
         edges: Vec<f64>,
         underflow: bool,
         overflow: bool,
         circular: bool,
     },
-    /// `"category_str"`: one bin per string, in order.
+    /// `"category_str"`: one bin per string in order.
     CategoryStr { categories: Vec<String>, flow: bool },
-    /// `"category_int"`: one bin per integer, in the order given (not sorted).
+    /// `"category_int"`: one bin per integer in the given order (not sorted).
     CategoryInt { categories: Vec<i64>, flow: bool },
-    /// `"boolean"`: false, then true.
+    /// `"boolean"`: two bins (`false`, then `true`).
     Boolean,
 }
 
-/// Where a value falls along an axis.
+/// Classification of where a value lands along an axis.
 enum Place {
     Underflow,
     Bin(usize),
-    /// The bin after the bins: the overflow, or a category axis's flow bin.
+    /// Overflow bin, or the flow bin of a category axis.
     Overflow,
 }
 
-/// The point a fraction `z` of the way from `lower` to `upper`, as boost-histogram computes it.
+/// Linearly interpolates between `lower` and `upper` at fraction `z`, matching `boost-histogram`.
 fn between(lower: f64, upper: f64, z: f64) -> f64 {
     (1.0 - z) * lower + z * upper
 }
 
-/// How far `value` is on the way from `lower` to `upper`; by their halves when the distance is beyond `f64`.
+/// Returns `(value - lower) / (upper - lower)`, halving operands if `upper - lower` overflows `f64`.
+#[inline]
 fn fraction(value: f64, lower: f64, upper: f64) -> f64 {
     let span = upper - lower;
     if span.is_finite() {
@@ -74,38 +74,54 @@ fn fraction(value: f64, lower: f64, upper: f64) -> f64 {
     }
 }
 
-/// Where `value` falls among equal bins from `lower` to `upper`; `None` if these are not finite. A reversed axis
-/// (`lower > upper`) has its underflow above `lower`.
+/// Locates `value` on a uniform axis from `lower` to `upper`, returning `None` if either bound is non-finite.
+///
+/// A reversed axis (`lower > upper`) places underflow above `lower`.
+#[inline]
 fn place_regular(value: f64, bins: usize, lower: f64, upper: f64, circular: bool) -> Option<Place> {
     if !lower.is_finite() || !upper.is_finite() {
         return None;
     }
-    // Rounding can take a value just below the end of the axis past its last bin.
+    // Floating-point rounding can push a value just below the upper bound to `bins`.
     let bin = |z: f64| Place::Bin(((z * bins as f64) as usize).min(bins - 1));
-    let (before, after) = if lower > upper && bins > 0 {
-        (value > lower, value <= upper)
-    } else {
-        (value < lower, value >= upper)
-    };
-    Some(if value.is_nan() {
-        Place::Overflow
-    } else if circular && bins > 0 && lower != upper {
+    // Fast path for standard increasing, non-circular regular axes.
+    if lower < upper && !circular && bins > 0 {
+        return Some(if value >= lower && value < upper {
+            bin(fraction(value, lower, upper))
+        } else if value < lower {
+            Place::Underflow
+        } else {
+            Place::Overflow
+        });
+    }
+    if value.is_nan() {
+        return Some(Place::Overflow);
+    }
+    if circular && bins > 0 && lower != upper {
         let z = fraction(value, lower, upper).rem_euclid(1.0);
-        if z.is_finite() {
+        return Some(if z.is_finite() {
             bin(z)
         } else {
             Place::Overflow
+        });
+    }
+    Some(if lower > upper && bins > 0 {
+        if value > lower {
+            Place::Underflow
+        } else if value <= upper {
+            Place::Overflow
+        } else {
+            bin(fraction(value, lower, upper))
         }
-    } else if before {
+    } else if value < lower {
         Place::Underflow
-    } else if after || bins == 0 {
-        Place::Overflow
     } else {
-        bin(fraction(value, lower, upper))
+        Place::Overflow
     })
 }
 
-/// Where `value` falls between `edges`; `None` if they do not go up from one finite number to another.
+/// Locates `value` between `edges`, returning `None` if `edges` has fewer than two elements or non-increasing/non-finite endpoints.
+#[inline]
 fn place_variable(mut value: f64, edges: &[f64], circular: bool) -> Option<Place> {
     let &[lower, .., upper] = edges else {
         return None;
@@ -129,8 +145,25 @@ fn place_variable(mut value: f64, edges: &[f64], circular: bool) -> Option<Place
     })
 }
 
+/// Maps a [`Place`] to a 0-based bin or storage index given axis flow flags and bin count.
+#[inline]
+fn index_of_flags(
+    place: Place,
+    flow: bool,
+    underflow: bool,
+    overflow: bool,
+    bins: usize,
+) -> Option<usize> {
+    let first = usize::from(flow && underflow);
+    match place {
+        Place::Underflow => (first == 1).then_some(0),
+        Place::Bin(i) => Some(first + i),
+        Place::Overflow => (flow && overflow).then_some(first + bins),
+    }
+}
+
 impl Axis {
-    /// An axis of this kind, with no metadata.
+    /// Creates an axis of the given `kind` with empty `metadata` and `writer_info`.
     pub fn new(kind: AxisKind) -> Self {
         Axis {
             kind,
@@ -139,8 +172,8 @@ impl Axis {
         }
     }
 
-    /// `bins` equal bins from `lower` to `upper`, with underflow and overflow, not circular (boost-histogram's
-    /// defaults).
+    /// Creates a regular axis with `bins` equal bins from `lower` to `upper`, underflow and overflow enabled, and
+    /// `circular = false` (matching `boost-histogram` defaults).
     pub fn regular(bins: usize, lower: f64, upper: f64) -> Self {
         Axis::new(AxisKind::Regular {
             bins,
@@ -152,12 +185,14 @@ impl Axis {
         })
     }
 
-    /// boost-histogram's `Integer` axis (hist's `hist.axis.Integer`): one bin per integer from `lower` to `upper - 1`,
-    /// with underflow and overflow, not circular. In UHI it is a regular axis of `upper - lower` bins whose
-    /// `writer_info` marks it (`{"boost-histogram": {"orig_type": "Integer"}}`), and whose bounds are written as JSON
-    /// integers, as boost-histogram writes and reads them (see [`Axis::integer_bounds`]). `upper == lower` gives a
-    /// valid zero-bin `Integer` axis (as boost-histogram allows, e.g. for growing axes); `upper < lower` gives an
-    /// invalid zero-bin axis which [`Axis::validate`] and [`Histogram::new`](crate::Histogram::new) refuse.
+    /// Creates a `boost-histogram` `Integer` axis (`hist.axis.Integer`): one bin per integer in `[lower, upper)`, with
+    /// underflow and overflow enabled and `circular = false`.
+    ///
+    /// In UHI this is represented as a regular axis of `upper - lower` bins tagged with
+    /// `writer_info["boost-histogram"]["orig_type"] = "Integer"`, whose bounds serialize as JSON integers (see
+    /// [`Axis::integer_bounds`]). `upper == lower` produces a valid zero-bin `Integer` axis (as `boost-histogram`
+    /// allows for growing axes); `upper < lower` produces an invalid zero-bin axis rejected by [`Axis::validate`] and
+    /// [`Histogram::new`](crate::Histogram::new).
     pub fn integer(lower: i32, upper: i32) -> Self {
         let bins = (i64::from(upper) - i64::from(lower)).max(0) as usize;
         Axis::regular(bins, f64::from(lower), f64::from(upper)).with_writer_info(
@@ -167,12 +202,12 @@ impl Axis {
         )
     }
 
-    /// The bounds of a regular axis that boost-histogram wrote as an `Integer` axis, as the integers they are: when
-    /// `writer_info` holds `{"boost-histogram": {"orig_type": "Integer"}}`, `lower` and `upper` are whole numbers of
-    /// at most 2^53 in size (so the `f64` holds them exactly) and `bins` is `upper - lower`, which boost-histogram
-    /// checks before it builds the axis. The JSON and zip writers write these two
-    /// as JSON integers (`0`, not `0.0`), since boost-histogram's reader passes them to `axis.Integer`, which
-    /// refuses floats; any other regular axis's bounds are written as floats.
+    /// Returns `(lower, upper)` as integers if this regular axis represents a `boost-histogram` `Integer` axis.
+    ///
+    /// Returns `Some` when `writer_info["boost-histogram"]["orig_type"] == "Integer"`, `lower` and `upper` are exact
+    /// integers with `|x| <= 2^53`, and `upper - lower == bins`. The JSON and zip writers emit these bounds as JSON
+    /// integers (`0`, not `0.0`) because `boost-histogram` rejects float bounds for `axis.Integer`; all other regular
+    /// axis bounds are emitted as floats.
     pub fn integer_bounds(&self) -> Option<(i64, i64)> {
         let AxisKind::Regular {
             bins, lower, upper, ..
@@ -192,7 +227,7 @@ impl Axis {
         .then_some((l, u))
     }
 
-    /// The bins between consecutive `edges`, with underflow and overflow, not circular.
+    /// Creates a variable-width axis from `edges` with underflow and overflow enabled and `circular = false`.
     pub fn variable(edges: impl Into<Vec<f64>>) -> Self {
         Axis::new(AxisKind::Variable {
             edges: edges.into(),
@@ -202,7 +237,7 @@ impl Axis {
         })
     }
 
-    /// One bin per string, with the flow bin.
+    /// Creates a string category axis with its flow bin enabled.
     pub fn category_str<S: Into<String>>(categories: impl IntoIterator<Item = S>) -> Self {
         Axis::new(AxisKind::CategoryStr {
             categories: categories.into_iter().map(Into::into).collect(),
@@ -210,7 +245,7 @@ impl Axis {
         })
     }
 
-    /// One bin per integer, with the flow bin.
+    /// Creates an integer category axis with its flow bin enabled.
     pub fn category_int(categories: impl Into<Vec<i64>>) -> Self {
         Axis::new(AxisKind::CategoryInt {
             categories: categories.into(),
@@ -218,18 +253,18 @@ impl Axis {
         })
     }
 
-    /// A false and a true bin.
+    /// Creates a boolean axis (`false` at bin 0, `true` at bin 1).
     pub fn boolean() -> Self {
         Axis::new(AxisKind::Boolean)
     }
 
-    /// This axis with `metadata[key] = value`: hist reads `name` and `label`.
+    /// Sets `metadata[key] = value` (`hist` reads `name` and `label`).
     pub fn with_metadata(mut self, key: &str, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.to_string(), value.into());
         self
     }
 
-    /// This axis with `writer_info[library][key] = value`.
+    /// Sets `writer_info[library][key] = value`.
     pub fn with_writer_info(
         mut self,
         library: &str,
@@ -293,8 +328,8 @@ impl Axis {
         text(&self.metadata, "label")
     }
 
-    /// The bins between the flow bins: `bins` of a regular axis, one fewer than the edges of a variable one, the
-    /// categories, 2 for a boolean axis.
+    /// Returns the number of non-flow bins (`bins` for regular, `edges.len() - 1` for variable, category count, or 2
+    /// for boolean).
     pub fn bins(&self) -> usize {
         match &self.kind {
             AxisKind::Regular { bins, .. } => *bins,
@@ -305,7 +340,7 @@ impl Axis {
         }
     }
 
-    /// Whether the storage holds an underflow bin before the bins (only regular and variable axes can).
+    /// Returns whether this axis has an underflow bin (only regular and variable axes can).
     pub fn underflow(&self) -> bool {
         match self.kind {
             AxisKind::Regular { underflow, .. } | AxisKind::Variable { underflow, .. } => underflow,
@@ -313,7 +348,7 @@ impl Axis {
         }
     }
 
-    /// Whether the storage holds a bin after the bins: the overflow bin, or a category axis's flow bin.
+    /// Returns whether this axis has a trailing flow bin (overflow for regular/variable, or `flow` for category axes).
     pub fn overflow(&self) -> bool {
         match self.kind {
             AxisKind::Regular { overflow, .. } | AxisKind::Variable { overflow, .. } => overflow,
@@ -322,7 +357,7 @@ impl Axis {
         }
     }
 
-    /// Whether this axis wraps values circularly (only regular and variable axes can).
+    /// Returns whether this axis wraps values circularly (only regular and variable axes can).
     pub fn circular(&self) -> bool {
         matches!(
             self.kind,
@@ -330,20 +365,21 @@ impl Axis {
         )
     }
 
-    /// The length of the storage along this axis: the bins and the flow bins it has.
+    /// Returns the storage extent along this axis (bins plus enabled flow bins, saturating at `usize::MAX`).
     pub fn extent(&self) -> usize {
         self.checked_extent().unwrap_or(usize::MAX)
     }
 
-    /// Checked `bins + underflow + overflow`, or `None` if it overflows `usize`.
+    /// Checked `bins + underflow + overflow`, returning `None` on `usize` overflow.
     fn checked_extent(&self) -> Option<usize> {
         self.bins()
             .checked_add(self.underflow() as usize + self.overflow() as usize)
     }
 
-    /// The `bins + 1` edges of a regular or variable axis (`None` for the others). A regular axis's edge `i` is
-    /// `(1 - z) * lower + z * upper` with `z = i / bins`, as boost-histogram computes it (`[lower]` without bins);
-    /// an Integer axis's (see [`Axis::integer_bounds`]) is `lower + i`, as boost-histogram's Integer axis gives it.
+    /// Returns the `bins + 1` bin edges for regular and variable axes (`None` for other kinds).
+    ///
+    /// Regular edges are computed as `(1 - z) * lower + z * upper` with `z = i / bins` (matching `boost-histogram`;
+    /// `[lower]` when `bins == 0`), and `Integer` axis edges (see [`Axis::integer_bounds`]) as `lower + i`.
     pub fn edges(&self) -> Option<Vec<f64>> {
         if let Some((lower, upper)) = self.integer_bounds() {
             return Some((lower..=upper).map(|edge| edge as f64).collect());
@@ -400,47 +436,60 @@ impl Axis {
         }
     }
 
-    /// The index of `place` among the bins, or among all the storage holds with `flow`; `None` for a flow bin that
-    /// is excluded or absent.
+    /// Maps `place` to a 0-based bin index (or storage index when `flow` is `true`), returning `None` for excluded or
+    /// disabled flow bins.
+    #[inline]
     fn index_of(&self, place: Place, flow: bool) -> Option<usize> {
-        let first = (flow && self.underflow()) as usize;
-        match place {
-            Place::Underflow => (first == 1).then_some(0),
-            Place::Bin(i) => Some(first + i),
-            Place::Overflow => (flow && self.overflow()).then(|| first + self.bins()),
-        }
+        index_of_flags(place, flow, self.underflow(), self.overflow(), self.bins())
     }
 
-    /// The bin index of a floating-point `value` on a regular or variable axis (`None` on other axis kinds, or when
-    /// `value` falls in a flow bin that is excluded or absent). With `flow`, `0` is the underflow bin when present
-    /// and indices can be passed directly to [`Histogram::position`](crate::Histogram::position).
+    /// Returns the bin index of a floating-point `value` on a regular or variable axis (`None` on other axis kinds, or
+    /// when `value` falls in an excluded or absent flow bin).
+    ///
+    /// When `flow` is `true`, `0` is the underflow bin (if enabled) and indices can be passed directly to
+    /// [`Histogram::position`](crate::Histogram::position).
+    #[inline]
     pub fn index_f64(&self, value: f64, flow: bool) -> Option<usize> {
-        let place = match &self.kind {
+        let (place, underflow, overflow, bins) = match &self.kind {
             AxisKind::Regular {
                 bins,
                 lower,
                 upper,
+                underflow,
+                overflow,
                 circular,
-                ..
-            } => place_regular(value, *bins, *lower, *upper, *circular),
+            } => (
+                place_regular(value, *bins, *lower, *upper, *circular)?,
+                *underflow,
+                *overflow,
+                *bins,
+            ),
             AxisKind::Variable {
-                edges, circular, ..
-            } => place_variable(value, edges, *circular),
-            _ => None,
+                edges,
+                underflow,
+                overflow,
+                circular,
+            } => (
+                place_variable(value, edges, *circular)?,
+                *underflow,
+                *overflow,
+                edges.len() - 1,
+            ),
+            _ => return None,
         };
-        self.index_of(place?, flow)
+        index_of_flags(place, flow, underflow, overflow, bins)
     }
 
-    /// The bin index of a string `value` on a `category_str` axis (`None` on other axis kinds, or when `value` is
-    /// absent and the flow bin is excluded or disabled).
+    /// Returns the bin index of a string `value` on a `category_str` axis (`None` on other axis kinds, or when
+    /// `value` is absent and the flow bin is excluded or disabled).
     pub fn index_str(&self, value: &str, flow: bool) -> Option<usize> {
         let bin = self.categories_str()?.iter().position(|c| c == value);
         self.index_of(bin.map_or(Place::Overflow, Place::Bin), flow)
     }
 
-    /// The bin index of an integer `value` on a `category_int` axis or a boost-histogram `Integer` axis (see
-    /// [`Axis::integer_bounds`]); `None` on other axis kinds, or when `value` falls in a flow bin that is excluded
-    /// or absent.
+    /// Returns the bin index of an integer `value` on a `category_int` axis or a `boost-histogram` `Integer` axis
+    /// (see [`Axis::integer_bounds`]); returns `None` on other axis kinds or when `value` falls in an excluded or
+    /// absent flow bin.
     pub fn index_int(&self, value: i64, flow: bool) -> Option<usize> {
         let place = if let AxisKind::CategoryInt { categories, .. } = &self.kind {
             let bin = categories.iter().position(|&c| c == value);
@@ -461,35 +510,63 @@ impl Axis {
         self.index_of(place, flow)
     }
 
-    /// The bin index of a boolean `value` on a `boolean` axis (`false` -> `0`, `true` -> `1`); `None` on other axis
-    /// kinds.
+    /// Returns the bin index of a boolean `value` on a `boolean` axis (`false` -> `0`, `true` -> `1`), or `None` on
+    /// other axis kinds.
     pub fn index_bool(&self, value: bool, _flow: bool) -> Option<usize> {
         matches!(self.kind, AxisKind::Boolean).then_some(usize::from(value))
-    }
-
-    /// The numbers that place a regular (its bounds) or variable (its edges) axis; none for the others.
-    fn coordinates(&self) -> Cow<'_, [f64]> {
-        match &self.kind {
-            AxisKind::Regular { lower, upper, .. } => vec![*lower, *upper].into(),
-            AxisKind::Variable { edges, .. } => edges.into(),
-            _ => Cow::default(),
-        }
     }
 
     /// Bit-exact equality of kind, `metadata`, and `writer_info`: all `NaN` floats compare equal and non-NaN floats
     /// are compared by `to_bits()`.
     pub fn eq_bits(&self, other: &Self) -> bool {
-        let shape = |a: &Axis| (a.type_name(), a.bins(), a.underflow(), a.overflow());
-        shape(self) == shape(other)
-            && self.circular() == other.circular()
-            && slice_f64_eq_bits(&self.coordinates(), &other.coordinates())
-            && self.categories_str() == other.categories_str()
-            && self.categories_int() == other.categories_int()
+        let same_kind = match (&self.kind, &other.kind) {
+            (
+                AxisKind::Regular {
+                    bins: b1,
+                    lower: l1,
+                    upper: u1,
+                    underflow: uf1,
+                    overflow: of1,
+                    circular: c1,
+                },
+                AxisKind::Regular {
+                    bins: b2,
+                    lower: l2,
+                    upper: u2,
+                    underflow: uf2,
+                    overflow: of2,
+                    circular: c2,
+                },
+            ) => {
+                b1 == b2
+                    && f64_eq_bits(*l1, *l2)
+                    && f64_eq_bits(*u1, *u2)
+                    && uf1 == uf2
+                    && of1 == of2
+                    && c1 == c2
+            }
+            (
+                AxisKind::Variable {
+                    edges: e1,
+                    underflow: uf1,
+                    overflow: of1,
+                    circular: c1,
+                },
+                AxisKind::Variable {
+                    edges: e2,
+                    underflow: uf2,
+                    overflow: of2,
+                    circular: c2,
+                },
+            ) => slice_f64_eq_bits(e1, e2) && uf1 == uf2 && of1 == of2 && c1 == c2,
+            _ => self.kind == other.kind,
+        };
+        same_kind
             && metadata_eq_bits(&self.metadata, &other.metadata)
             && writer_info_eq_bits(&self.writer_info, &other.writer_info)
     }
 
-    /// The schema's `type` of this axis.
+    /// Returns the schema `type` name for this axis.
     pub fn type_name(&self) -> &'static str {
         match &self.kind {
             AxisKind::Regular { .. } => "regular",
@@ -500,16 +577,18 @@ impl Axis {
         }
     }
 
-    /// Checks what the schema and boost-histogram require of an axis: a regular axis has finite `lower` and `upper`,
-    /// with `lower != upper` when `bins > 0` (`upper < lower` is allowed, as boost-histogram allows it) and `bins == 0`
-    /// allowed only for a boost-histogram `Integer` axis with `lower == upper` (see [`Axis::integer_bounds`]); a
-    /// variable axis has at least two edges, finite and strictly increasing; categories are unique; every axis's extent
-    /// (flow bins included) is at most [`MAX_CELLS`]; metadata keys are not empty.
+    /// Validates this axis against UHI and `boost-histogram` invariants, prefixing error paths with `at`.
+    ///
+    /// Regular axes must have finite `lower` and `upper`, with `lower != upper` when `bins > 0` (`upper < lower` is
+    /// permitted) and `bins == 0` allowed only for a `boost-histogram` `Integer` axis with `lower == upper` (see
+    /// [`Axis::integer_bounds`]). Variable axes need at least two finite, strictly increasing edges. Categories must
+    /// be unique, every axis extent (flow included) must be at most [`MAX_CELLS`], and metadata keys must be
+    /// non-empty.
     pub fn validate(&self, at: &str) -> Result<()> {
         self.check().map_err(|e| e.within(at))
     }
 
-    /// As [`validate`](Axis::validate), with errors placed within the axis.
+    /// Validates this axis with unprefixed error paths relative to the axis itself.
     pub(crate) fn check(&self) -> Result<()> {
         match &self.kind {
             AxisKind::Regular {

@@ -1,11 +1,11 @@
-//! The five storage types of the schema.
+//! The five UHI storage types.
 //!
-//! Every array holds one number per cell of the histogram, flow bins included, in row-major order: the last axis
-//! varies fastest, as NumPy lays out the arrays `hist` and `boost-histogram` return with `flow=True`.
+//! Every storage array holds one value per histogram cell, including flow bins, in row-major order (last axis
+//! fastest, matching NumPy and `boost-histogram` with `flow=True`).
 
 use crate::metadata::slice_f64_eq_bits;
 
-/// A storage type, without its data.
+/// Storage type tag without bin data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageType {
     Int,
@@ -16,7 +16,7 @@ pub enum StorageType {
 }
 
 impl StorageType {
-    /// The schema's `type`: `int`, `double`, `weighted`, `mean` or `weighted_mean`.
+    /// Returns the schema `type` name: `"int"`, `"double"`, `"weighted"`, `"mean"`, or `"weighted_mean"`.
     pub fn name(self) -> &'static str {
         match self {
             StorageType::Int => "int",
@@ -27,7 +27,7 @@ impl StorageType {
         }
     }
 
-    /// The schema's keys of this type's arrays, in the schema's order.
+    /// Returns the schema array keys for this storage type in canonical order.
     pub fn keys(self) -> &'static [&'static str] {
         match self {
             StorageType::Int | StorageType::Double => &["values"],
@@ -49,8 +49,8 @@ impl StorageType {
             .find(|t| t.name() == name)
     }
 
-    /// What the array `key` holds in a cell without fills: 0, but NaN for the `variances` of a `weighted_mean`
-    /// storage, as boost-histogram gives them.
+    /// Returns the default value for an unfilled cell in array `key`: `NaN` for `weighted_mean.variances` (matching
+    /// `boost-histogram`), and `0.0` otherwise.
     pub(crate) fn empty_cell(self, key: &str) -> f64 {
         if self == StorageType::WeightedMean && key == "variances" {
             f64::NAN
@@ -60,16 +60,16 @@ impl StorageType {
     }
 }
 
-/// The bins of a histogram.
+/// Bin storage for a histogram.
 ///
-/// `mean` is boost-histogram's `Mean` storage (a profile): per cell the number of fills `counts`, the mean of the
-/// samples `values`, and their sample variance `variances` (the sum of squared deviations over `counts - 1`).
-/// `weighted_mean` is its `WeightedMean`: the sums of weights and of squared weights, the weighted mean, and the
-/// weighted variance (the weighted sum of squared deviations over `sum_of_weights - sum_of_weights_squared /
-/// sum_of_weights`, NaN for an empty cell).
+/// - `Mean` matches `boost-histogram`'s `Mean` profile storage: per-cell fill `counts`, sample means (`values`), and
+///   sample `variances` (sum of squared deviations divided by `counts - 1`).
+/// - `WeightedMean` matches `WeightedMean`: `sum_of_weights`, `sum_of_weights_squared`, weighted means (`values`), and
+///   weighted `variances` (weighted sum of squared deviations divided by `sum_of_weights - sum_of_weights_squared /
+///   sum_of_weights`, or `NaN` for an empty cell).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Storage {
-    /// A storage with its type only and no bins (metadata-only): reading the values gives zeros.
+    /// Metadata-only storage carrying only its type and no bin arrays; accessors return zeros.
     Empty(StorageType),
     Int {
         values: Vec<i64>,
@@ -94,14 +94,14 @@ pub enum Storage {
     },
 }
 
-/// One array of a storage, borrowed.
+/// Borrowed reference to a single storage array.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ArrayRef<'a> {
     Int(&'a [i64]),
     Float(&'a [f64]),
 }
 
-/// One array of a storage, to fill in.
+/// Mutable reference to a single storage array.
 pub(crate) enum ArrayMut<'a> {
     Int(&'a mut Vec<i64>),
     Float(&'a mut Vec<f64>),
@@ -126,7 +126,7 @@ impl ArrayRef<'_> {
         }
     }
 
-    /// Appends the numbers to `out`, 8 little-endian bytes each.
+    /// Appends all values to `out` as 8-byte little-endian integers or floats.
     pub(crate) fn write_le_bytes(&self, out: &mut Vec<u8>) {
         out.reserve(8 * self.len());
         match self {
@@ -136,7 +136,7 @@ impl ArrayRef<'_> {
     }
 }
 
-/// The arrays of a borrowed storage under their schema keys, each as an `$array` (`ArrayRef` or `ArrayMut`).
+/// Returns `(key, array)` pairs for a storage in schema order, wrapped in `$array` (`ArrayRef` or `ArrayMut`).
 macro_rules! arrays_of {
     ($storage:expr, $array:ident) => {
         match $storage {
@@ -175,28 +175,28 @@ macro_rules! arrays_of {
 }
 
 impl Storage {
-    /// `cells` zeros of this type (a `weighted_mean` storage's `variances` are NaN, as boost-histogram's are for
-    /// an empty cell).
+    /// Creates a zero-initialized storage of `cells` cells (`variances` are `NaN` for `WeightedMean`, matching
+    /// `boost-histogram`).
     pub fn zeros(storage_type: StorageType, cells: usize) -> Storage {
-        let z = || vec![0.0; cells];
+        let zeros = || vec![0.0; cells];
         match storage_type {
             StorageType::Int => Storage::Int {
                 values: vec![0; cells],
             },
-            StorageType::Double => Storage::Double { values: z() },
+            StorageType::Double => Storage::Double { values: zeros() },
             StorageType::Weighted => Storage::Weighted {
-                values: z(),
-                variances: z(),
+                values: zeros(),
+                variances: zeros(),
             },
             StorageType::Mean => Storage::Mean {
-                counts: z(),
-                values: z(),
-                variances: z(),
+                counts: zeros(),
+                values: zeros(),
+                variances: zeros(),
             },
             StorageType::WeightedMean => Storage::WeightedMean {
-                sum_of_weights: z(),
-                sum_of_weights_squared: z(),
-                values: z(),
+                sum_of_weights: zeros(),
+                sum_of_weights_squared: zeros(),
+                values: zeros(),
                 variances: vec![f64::NAN; cells],
             },
         }
@@ -237,20 +237,22 @@ impl Storage {
                 .all(|((_, a), (_, b))| a.eq_bits(&b))
     }
 
-    /// Each array with its schema key, in the order of `StorageType::keys`; none for an empty storage.
+    /// Returns each storage array paired with its schema key in `StorageType::keys` order (empty for
+    /// [`Storage::Empty`]).
     pub fn arrays(&self) -> Vec<(&'static str, ArrayRef<'_>)> {
         arrays_of!(self, ArrayRef)
     }
 
-    /// As [`arrays`](Storage::arrays), to fill in.
+    /// Mutable counterpart to [`Storage::arrays`].
     pub(crate) fn arrays_mut(&mut self) -> Vec<(&'static str, ArrayMut<'_>)> {
         arrays_of!(self, ArrayMut)
     }
 }
 
-/// What a `weighted_mean` cell's sum of squared deviations is divided by to give its variance: `Σw - Σw² / Σw`,
-/// computed as `(w * w - w2) / w` so that a single fill (`w2 == w * w`) gives exactly 0 instead of the rounding noise
-/// of non-dyadic weights.
+/// Computes the Bessel-corrected denominator `Σw - Σw² / Σw` for a `weighted_mean` cell.
+///
+/// Uses `(w * w - w2) / w` when `w * w` is finite so that a single fill (`w2 == w * w`) evaluates to exact `0.0`
+/// without rounding noise for non-dyadic weights.
 pub(crate) fn weighted_denominator(w: f64, w2: f64) -> f64 {
     let ww = w * w;
     if w == 0.0 {
@@ -262,9 +264,11 @@ pub(crate) fn weighted_denominator(w: f64, w2: f64) -> f64 {
     }
 }
 
-/// The sum of squared deviations of a profile's cell from its variance, whose `denominator` is `counts - 1` (`mean`)
-/// or [`weighted_denominator`] (`weighted_mean`). Where that is not positive or either is not finite it is 0: one
-/// fill does not deviate from its own mean, and a non-finite variance must not spread to the cells it is added to.
+/// Recovers the sum of squared deviations from a profile cell's `variance` and `denominator` (`counts - 1` for `mean`,
+/// or [`weighted_denominator`] for `weighted_mean`).
+///
+/// Returns `0.0` when `denominator <= 0.0` or either input is non-finite so a single fill has zero deviation and
+/// non-finite variances do not poison merged cells.
 pub(crate) fn deviations(variance: f64, denominator: f64) -> f64 {
     if variance.is_finite() && denominator > 0.0 && denominator.is_finite() {
         variance * denominator

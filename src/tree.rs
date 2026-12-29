@@ -1,15 +1,12 @@
-//! JSON text read into a tree whose rectangular nested lists of numbers are each one array (8 bytes a number,
-//! whatever the nesting), with Python's `NaN`, `Infinity` and `-Infinity` read as numbers. `serde_json` parses the
-//! text; this module only chooses what it builds.
+//! Compact JSON value tree that stores rectangular nested numeric arrays flat (8 bytes per number, regardless of
+//! nesting) while supporting Python's `NaN`, `Infinity`, and `-Infinity` tokens via `serde_json`.
 //!
-//! `serde_json` refuses the three words, so they are replaced, outside strings, by an empty object padded with
-//! spaces to the same length (`NaN` by `{} `), which keeps the line and column of a later syntax error. A file can
-//! hold empty objects of its own, so the replacement notes, in the order of the text, what every empty object
-//! outside strings stands for: an object of the file, or one of the words. `serde_json` meets the empty objects in
-//! the same order, and each takes its meaning from the front of that queue. The replacement is made while
-//! `serde_json` reads, through a buffered reader, so the text is not copied and the queue holds no more than the
-//! empty objects of the buffer (8 KiB) ahead of the parser: a valid file is read exactly, and a non-finite number
-//! costs what any number costs.
+//! Because `serde_json` rejects non-finite literals, a streaming wrapper replaces them outside strings with a
+//! space-padded empty object of identical byte length (e.g., `NaN` -> `{} `) so syntax error line/column positions
+//! stay intact. A FIFO queue records whether each empty object encountered outside strings is a genuine `{}` or one
+//! of the three non-finite tokens; `serde_json` visits empty objects in the same order and pops their meanings from
+//! the queue. Streaming through an 8 KiB `BufReader` avoids copying the input text and keeps queue size bounded to
+//! the lookahead buffer.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -18,21 +15,22 @@ use std::io::{BufReader, Read};
 
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 
-use crate::array::{integer, Array, Numbers};
+use crate::array::{cell_count, integer, Array, Numbers};
 use crate::storage::ArrayRef;
 
-/// A JSON value. Nested lists of numbers that are rectangular (every list at a depth of the same length, the
-/// numbers all at the same depth) are one `Array`, of integers if all are integers (or none is there), otherwise
-/// of floating-point numbers; an empty list is an `Array` of shape `[0]`. Any other list is `List`.
+/// A parsed JSON value.
+///
+/// Rectangular nested lists of numbers are collapsed into a single `Array` (`Int` if all elements are exact `i64`s or
+/// empty, otherwise `Float`; `[]` becomes shape `[0]`). Non-rectangular or non-numeric lists stay as `List`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Node {
     Null,
     Bool(bool),
     Int(i64),
-    /// A number with a fraction or exponent, an integer beyond `i64`, or one of Python's non-finite words.
+    /// A float, an integer outside `i64` range, or a non-finite literal (`NaN`, `Infinity`, `-Infinity`).
     Float(f64),
     Str(String),
-    /// Boxed, so that a node is at most 32 bytes.
+    /// Boxed to keep `size_of::<Node>() <= 32`.
     Array(Box<Array>),
     List(Vec<Node>),
     Map(BTreeMap<String, Node>),
@@ -41,7 +39,7 @@ pub(crate) enum Node {
 const _: () = assert!(std::mem::size_of::<Node>() <= 32);
 
 impl Node {
-    /// What the value is, for error messages.
+    /// Returns a human-readable type label for error messages.
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Node::Null => "null",
@@ -53,7 +51,7 @@ impl Node {
         }
     }
 
-    /// The elements of a list; any other value is given back.
+    /// Consumes a list or array into an iterator over its top-level elements; returns non-list nodes unchanged.
     pub(crate) fn into_elements(self) -> Result<Box<dyn ExactSizeIterator<Item = Node>>, Node> {
         match self {
             Node::List(list) => Ok(Box::new(list.into_iter())),
@@ -64,10 +62,10 @@ impl Node {
 }
 
 impl Array {
-    /// The elements along the first axis, of which there must be one: numbers, or arrays of the other axes.
+    /// Splits this array along its first axis (which must exist) into scalar nodes or lower-dimensional sub-arrays.
     fn into_elements(self) -> impl ExactSizeIterator<Item = Node> {
         let shape = self.shape[1..].to_vec();
-        let size: usize = shape.iter().product();
+        let size = cell_count(&shape);
         (0..self.shape[0]).map(move |k| match (&self.numbers, shape.is_empty()) {
             (Numbers::Int(v), true) => Node::Int(v[k]),
             (Numbers::Float(v), true) => Node::Float(v[k]),
@@ -84,7 +82,7 @@ impl Array {
     }
 }
 
-/// A scalar as JSON shows it, anything else by its kind.
+/// Formats scalars as JSON literals and composite values by their [`Node::kind`].
 impl fmt::Display for Node {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -102,7 +100,7 @@ impl fmt::Display for Node {
     }
 }
 
-/// What an empty object of the text given to `serde_json` stands for.
+/// Meaning of an empty `{}` object encountered in the byte stream fed to `serde_json`.
 #[derive(Clone, Copy)]
 enum Empty {
     Object,
@@ -117,7 +115,7 @@ const WORDS: [(&[u8], Empty); 3] = [
     (b"Infinity", Empty::Infinity),
 ];
 
-/// Parses JSON text that may hold `NaN`, `Infinity` and `-Infinity` outside strings.
+/// Parses JSON text, allowing Python's `NaN`, `Infinity`, and `-Infinity` outside strings.
 pub(crate) fn parse(text: &str) -> serde_json::Result<Node> {
     fn read<'a, R: serde_json::de::Read<'a>>(
         mut de: serde_json::Deserializer<R>,
@@ -129,7 +127,7 @@ pub(crate) fn parse(text: &str) -> serde_json::Result<Node> {
     }
     let empties = RefCell::new(VecDeque::new());
     if !text.contains("NaN") && !text.contains("Infinity") {
-        // Nothing to replace, and `serde_json` is faster on the text itself.
+        // Skip the substitution wrapper when no non-finite tokens appear; `from_str` is faster.
         return read(serde_json::Deserializer::from_str(text), &empties);
     }
     let reader = Replace {
@@ -144,14 +142,15 @@ pub(crate) fn parse(text: &str) -> serde_json::Result<Node> {
     read(serde_json::Deserializer::from_reader(reader), &empties)
 }
 
-/// The text with the non-finite words replaced outside strings, noting what each empty object stands for.
+/// Streaming reader that substitutes `NaN`/`Infinity`/`-Infinity` outside strings with `{}` placeholders and queues
+/// each empty object's true meaning.
 struct Replace<'a> {
     bytes: &'a [u8],
     i: usize,
     in_string: bool,
-    /// After a backslash in a string.
+    /// True immediately after an unescaped backslash inside a string.
     escaped: bool,
-    /// The word being replaced.
+    /// Byte span of the non-finite token currently being replaced.
     word: std::ops::Range<usize>,
     empties: &'a RefCell<VecDeque<Empty>>,
 }
@@ -168,7 +167,7 @@ impl Read for Replace<'_> {
 }
 
 impl Replace<'_> {
-    /// The byte at `i` as `serde_json` is to read it.
+    /// Returns the transformed byte at `self.i` for `serde_json`.
     fn next_byte(&mut self) -> u8 {
         let (i, c) = (self.i, self.bytes[self.i]);
         if self.word.contains(&i) {
@@ -219,16 +218,16 @@ impl<'de> DeserializeSeed<'de> for Seed<'_> {
     }
 }
 
-/// A list while its elements all have one shape (`[]` for numbers): how many there are, and their numbers.
+/// Accumulates elements of a JSON list while all elements share a single numeric shape (`[]` for scalars).
 struct Rows {
     count: usize,
     shape: Vec<usize>,
     numbers: Numbers,
-    /// Some number is not an integer, or not one of `i64`.
+    /// True if any float is non-integral or outside `i64` range.
     fraction: bool,
-    /// Some number is `-0.0`, which no integer is.
+    /// True if any float is `-0.0` (which cannot be represented as `i64`).
     negative_zero: bool,
-    /// Some integer is beyond 2^53 and not a number `f64` holds.
+    /// True if any integer exceeds `2^53` and cannot be represented exactly in `f64`.
     inexact: bool,
 }
 
@@ -244,7 +243,7 @@ impl Rows {
         }
     }
 
-    /// Adds an element, unless it is not a number or array of the shape of those before.
+    /// Appends `element` if it is a number or array matching the current element shape; returns `false` otherwise.
     fn push(&mut self, element: &Node) -> bool {
         let (shape, more): (&[usize], _) = match element {
             Node::Int(i) => (&[], ArrayRef::Int(std::slice::from_ref(i))),
@@ -280,8 +279,10 @@ impl Rows {
         true
     }
 
-    /// Adds numbers of the other kind than those before. All become integers when each of them is one, so that none
-    /// is rounded, but for the sake of a `-0.0` only if some would be; otherwise they become floating-point numbers.
+    /// Merges elements of the opposite numeric representation (`Int` vs `Float`).
+    ///
+    /// Keeps exact `i64` storage when all values are exact integers (preserving `> 2^53` precision), except when
+    /// `-0.0` is present and no integer would lose precision as `f64`; otherwise promotes to `f64`.
     fn push_mixed(&mut self, more: ArrayRef<'_>) {
         let numbers = std::mem::replace(&mut self.numbers, Numbers::Int(vec![]));
         self.numbers = if !self.fraction && (self.inexact || !self.negative_zero) {
@@ -369,15 +370,15 @@ impl<'de> Visitor<'de> for Seed<'_> {
         }
         if map.is_empty() {
             return match self.empties.borrow_mut().pop_front() {
-                // A text without words to replace has none noted.
+                // Fast path (`from_str`, no non-finite tokens) leaves the queue empty.
                 Some(Empty::Object) | None => Ok(Node::Map(map)),
                 Some(Empty::NaN) => Ok(Node::Float(f64::NAN)),
                 Some(Empty::Infinity) => Ok(Node::Float(f64::INFINITY)),
                 Some(Empty::NegInfinity) => Ok(Node::Float(f64::NEG_INFINITY)),
             };
         }
-        // When another crate in the workspace enables `serde_json/arbitrary_precision`, Cargo feature unification
-        // makes `serde_json` give every JSON number to `deserialize_any` as this map of one entry, its text.
+        // When another workspace crate enables `serde_json/arbitrary_precision`, Cargo feature unification makes
+        // `serde_json` pass every JSON number to `deserialize_any` as a single-entry map containing its raw text.
         match map.get("$serde_json::private::Number") {
             Some(Node::Str(raw)) if map.len() == 1 => number(raw).map_err(A::Error::custom),
             _ => Ok(Node::Map(map)),
@@ -385,12 +386,16 @@ impl<'de> Visitor<'de> for Seed<'_> {
     }
 }
 
-/// The text of a JSON number, read as `serde_json` reads it with `float_roundtrip`: without a fraction or exponent
-/// (and not `-0`) an integer if it fits `i64`, otherwise the nearest `f64`, which must be finite.
+/// Parses a raw JSON number token identically to `serde_json` with `float_roundtrip`: exact `i64` if it has no
+/// fraction/exponent (and is not `-0`), otherwise the nearest finite `f64`.
 fn number(raw: &str) -> Result<Node, &'static str> {
-    match (raw.parse::<i64>(), raw.parse::<f64>()) {
-        (Ok(i), _) if raw != "-0" => Ok(Node::Int(i)),
-        (_, Ok(x)) if x.is_finite() => Ok(Node::Float(x)),
+    if raw != "-0" {
+        if let Ok(i) = raw.parse::<i64>() {
+            return Ok(Node::Int(i));
+        }
+    }
+    match raw.parse::<f64>() {
+        Ok(x) if x.is_finite() => Ok(Node::Float(x)),
         _ => Err("number out of range"),
     }
 }
